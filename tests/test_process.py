@@ -1,5 +1,6 @@
 import json
 import os
+import socket
 import subprocess
 import sys
 import threading
@@ -93,6 +94,65 @@ def test_bad_config_leaves_the_current_connection_alone(home, xray, settings, li
     with pytest.raises(core.CoreError):
         start(home, xray, settings, [bad])
     assert daemon.running(home) == state
+
+
+def test_busy_new_port_leaves_the_current_connection_alone(home, xray, settings, links):
+    state = start(home, xray, settings, [parse(links[0])])
+    with socket.create_server(("127.0.0.1", 0)) as other:
+        busy = settings | {"port": other.getsockname()[1]}
+        with pytest.raises(core.CoreError, match="already in use"):
+            start(home, xray, busy, [parse(links[0])])
+    assert daemon.running(home) == state
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs a shell script")
+@pytest.mark.parametrize("command", ["exec", ""])
+def test_xray_behind_a_script_is_never_left_running(home, xray, settings, links, command):
+    script = home / "wrapper"
+    script.write_text(f'#!/bin/sh\n{command} "{xray}" "$@"\nexit $?\n')
+    script.chmod(0o755)
+    if command:
+        state = start(home, script, settings, [parse(links[0])])
+        assert daemon.running(home) == state
+        daemon.stop(home)
+    else:
+        with pytest.raises(core.CoreError, match="script"):
+            start(home, script, settings, [parse(links[0])])
+    deadline = time.monotonic() + 5
+    while probe._listening(settings["port"]):
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
+
+
+def test_full_disk_does_not_prevent_stopping(home, xray, settings, links, monkeypatch):
+    start(home, xray, settings, [parse(links[0])])
+
+    def full(*_):
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr(stats, "record", full)
+    daemon.stop(home)
+    assert not probe._listening(settings["port"])
+
+
+def test_unusable_xray_is_reported_not_blamed_on_servers(home, links):
+    broken = home / "broken"
+    broken.write_bytes(b"junk")
+    with pytest.raises(core.CoreError, match="Could not run xray"):
+        list(probe.delays(home, broken, parse_many("\n".join(links))[0]))
+
+
+def test_waits_for_every_test_port(home, xray, links, monkeypatch):
+    checked, real = set(), probe._listening
+    monkeypatch.setattr(probe, "_listening", lambda port: real(port) and not checked.add(port))
+    with probe._test_xray(home, xray, parse_many("\n".join(links))[0]) as ports:
+        assert checked == set(ports)
+
+
+def test_only_one_window(tmp_path):
+    with store.lock(tmp_path), pytest.raises(OSError):
+        store.lock(tmp_path)
+    store.lock(tmp_path).close()
 
 
 def test_restart_replaces_and_rotates_logs(home, xray, settings, links):

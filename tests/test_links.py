@@ -77,6 +77,13 @@ def test_one_bad_link_does_not_discard_the_rest():
 
 def test_renaming_keeps_identity():
     assert parse(LINKS[0]).id == parse(LINKS[0].partition("#")[0] + "#other").id
+    renamed = [parse("vmess://" + b64(VMESS | change)).id for change in ({}, {"ps": "x"}, {"add": "b.com"})]
+    assert renamed[0] == renamed[1] != renamed[2]
+
+
+def test_address_cannot_carry_control_characters():
+    with pytest.raises(ValueError, match="address"):
+        parse("vmess://" + b64(VMESS | {"add": "\x1b]0;title\x1b\\"}))
 
 
 def test_subscription_cannot_reach_local_files():
@@ -105,6 +112,11 @@ def test_xray_accepts_routing_options(home, xray, settings, country):
 def test_bad_rule_names_its_line():
     with pytest.raises(ValueError, match="Rule 2"):
         config.parse_rules("direct a.com\nallow b.com")
+
+
+def test_plain_domains_do_not_match_parts_of_other_names():
+    rules = config.parse_rules("direct x.com\nblock *.y.com\nproxy full:z.com\ndirect 2001:db8::/32")
+    assert [match for _, _, match in rules] == ["domain:x.com", "domain:y.com", "full:z.com", "2001:db8::/32"]
 
 
 def test_damaged_data_file_is_kept(tmp_path):

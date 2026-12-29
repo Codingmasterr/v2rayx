@@ -6,7 +6,7 @@ readme = "README.md"
 license = "GPL-3.0-or-later"
 license-files = ["LICENSE"]
 authors = [
-    { name = "aryakvn" }
+    { name = "codingmasterr" }
 ]
 requires-python = ">=3.10"
 dependencies = [

@@ -4,6 +4,7 @@ import base64
 import hashlib
 import json
 from dataclasses import dataclass
+from functools import cached_property
 from urllib.parse import unquote, urlsplit
 
 # xray settings that read or write local files or change how sockets are opened.
@@ -17,9 +18,14 @@ class Server:
     outbound: dict
     sub: str = ""
 
-    @property
+    @cached_property
     def id(self) -> str:
-        return hashlib.sha256(self.link.partition("#")[0].encode()).hexdigest()[:12]
+        key = self.link.partition("#")[0]
+        if self.outbound["protocol"] == "vmess":  # keeps its name inside the encoded part
+            raw = json.loads(_b64(key.partition("://")[2]))
+            raw.pop("ps", None)
+            key = json.dumps(raw, sort_keys=True)
+        return hashlib.sha256(key.encode()).hexdigest()[:12]
 
     @property
     def tag(self) -> str:
@@ -42,10 +48,12 @@ def parse(link: str, sub: str = "") -> Server:
         raise ValueError("unsupported link type")
     name, outbound = PARSERS[scheme](link)
     settings = outbound["settings"]
-    if not settings["address"] or not 0 < settings["port"] < 65536:
+    address = settings["address"]
+    # Addresses are shown on screen, where control characters would reach the terminal.
+    if not address or not address.isprintable() or not 0 < settings["port"] < 65536:
         raise ValueError("missing or invalid address or port")
     name = "".join(c for c in name if c.isprintable()).strip()
-    return Server(name or f"{settings['address']}:{settings['port']}", link, outbound, sub)
+    return Server(name or f"{address}:{settings['port']}", link, outbound, sub)
 
 
 def parse_many(text: str, sub: str = "") -> tuple[list[Server], list[str]]:
@@ -70,7 +78,7 @@ def parse_many(text: str, sub: str = "") -> tuple[list[Server], list[str]]:
 
 def _b64(text: str) -> str:
     text = "".join(text.split()).replace("-", "+").replace("_", "/").rstrip("=")
-    return base64.b64decode(text + "=" * (-len(text) % 4), validate=True).decode("utf-8")
+    return base64.b64decode(text + "=" * (-len(text) % 4), validate=True).decode("utf-8-sig")
 
 
 def _host_port(text: str) -> tuple[str, int]:

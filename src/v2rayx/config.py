@@ -2,11 +2,20 @@
 
 import ipaddress
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from .links import Server
 
 PROBE_URL = "https://www.gstatic.com/generate_204"
-MODES = {"manual": "Manual", "fastest": "Fastest", "balanced": "Balanced"}
+# Always-connect mode tests the connection with these. Each replies with only the IP address it sees.
+CHECK_URLS = ("https://ifconfig.rest/", "https://icanhazip.com/")
+MODES = {
+    "manual": "Manual",
+    "fastest": "Fastest",
+    "balanced": "Balanced",
+    "always": "Auto-always-connect",
+}
+ONE_SERVER = ("manual", "always")
 # Only countries present in the geo files shipped with xray.
 COUNTRIES = {
     "ir": ("Iran", ["geosite:category-ir"], ["geoip:ir"]),
@@ -42,7 +51,7 @@ def build(servers: list[Server], settings: dict, mode: str, metrics_port: int, l
             {"tag": "block", "protocol": "freedom", "settings": {"firewall": [{"action": "block"}]}},
         ],
     }
-    if mode == "manual":
+    if mode in ONE_SERVER:
         target = {"outboundTag": servers[0].tag}
     else:
         target = {"balancerTag": "auto"}
@@ -58,7 +67,11 @@ def build(servers: list[Server], settings: dict, mode: str, metrics_port: int, l
         "domainStrategy": "AsIs",
         "rules": [*_rules(settings, target), {"network": "tcp,udp", **target}],
     }
-    if mode != "manual":
+    if mode == "always":
+        # Before the user's rules: one that sends these sites around the server would hide that it is down.
+        sites = [f"full:{urlsplit(url).hostname}" for url in CHECK_URLS]
+        config["routing"]["rules"].insert(0, {"domain": sites, **target})
+    if mode not in ONE_SERVER:
         strategy = "leastPing" if mode == "fastest" else "roundRobin"
         config["routing"]["balancers"] = [
             {
@@ -95,7 +108,12 @@ def parse_rules(text: str) -> list[tuple[str, str, str]]:
             continue
         if len(words) != 2 or words[0] not in ("proxy", "direct", "block"):
             raise ValueError(f"Rule {number}: expected 'proxy|direct|block <match>'")
-        rules.append((words[0], "ip" if _is_ip(words[1]) else "domain", words[1]))
+        action, match = words
+        if _is_ip(match):
+            rules.append((action, "ip", match))
+        else:
+            # xray matches a bare name anywhere in the domain, so "x.com" would also catch netflix.com.
+            rules.append((action, "domain", match if ":" in match else "domain:" + match.lstrip("*.")))
     return rules
 
 

@@ -1,9 +1,11 @@
 """The background xray process. It outlives the TUI and is controlled through xray.pid."""
 
+import contextlib
 import json
 import os
 import socket
 import subprocess
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -46,7 +48,8 @@ def running(home: Path) -> dict | None:
 def stop(home: Path) -> None:
     if found := _find(home):
         process, state = found
-        stats.record(home, state)  # before terminate(): the counters die with the process
+        with contextlib.suppress(OSError):  # a full disk must not make xray impossible to stop
+            stats.record(home, state)  # before terminate(): the counters die with the process
         try:
             process.terminate()
             process.wait(5)
@@ -100,8 +103,11 @@ def last_line(output: bytes) -> str:
 def start(home: Path, xray: Path, config: dict, info: dict) -> dict:
     """Validate the config, replace any running xray, and return the new state once it is ready."""
     validate(home, xray, config)
-    stop(home)
     port = config["inbounds"][0]["port"]
+    current = running(home)
+    if current and current["port"] != port:
+        _check_port(port)  # before stop(), so a port in use leaves the current connection alone
+    stop(home)
     metrics_port = int(config["metrics"]["listen"].rpartition(":")[2])
     _check_port(port)
     _check_port(metrics_port)
@@ -133,11 +139,22 @@ def start(home: Path, xray: Path, config: dict, info: dict) -> dict:
             if time.monotonic() > deadline:
                 raise CoreError("xray did not start within 10 seconds")
             time.sleep(0.1)
+        exe = psutil.Process(process.pid).exe()
+        if not _same_path(exe, state["exe"]):  # the path was a script that replaced itself with xray
+            state["exe"] = exe
+            store.save(home / "state.json", state)
+        if not _find(home):
+            raise CoreError("The xray path is a script v2rayx can't control. Use the xray program itself.")
     except BaseException as e:
+        with contextlib.suppress(psutil.Error):
+            for child in psutil.Process(process.pid).children(recursive=True):
+                child.kill()
         process.kill()
         process.wait()
         stop(home)
         if isinstance(e, OSError):
             raise CoreError(f"Could not start xray: {e}") from e
         raise
+    # Collect its exit status, or it stays a zombie that stop() in another process waits for in vain.
+    threading.Thread(target=process.wait, daemon=True).start()
     return state

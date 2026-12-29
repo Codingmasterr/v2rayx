@@ -32,11 +32,19 @@ class Stopped(CoreError):
         super().__init__("Stopped")
 
 
+class CannotRun(CoreError):
+    """The xray binary itself is unusable, whatever the servers are."""
+
+
 def cancel() -> None:
     """Stop all tests until reset(), so quitting never waits for them or leaves an xray behind."""
     _cancelled.set()
     for process in list(_active):
         process.kill()
+
+
+def cancelled() -> bool:
+    return _cancelled.is_set()
 
 
 def reset() -> None:
@@ -56,7 +64,7 @@ def _test_xray(home: Path, xray: Path, servers: list[Server]) -> Iterator[list[i
                 env=environment(home, xray),
             )
         except OSError as e:
-            raise CoreError(f"Could not run xray: {e}") from e
+            raise CannotRun(f"Could not run xray: {e}") from e
         _active.add(process)
         try:
             if _cancelled.is_set():  # checked after add(), so cancel() can't miss this process
@@ -64,7 +72,7 @@ def _test_xray(home: Path, xray: Path, servers: list[Server]) -> Iterator[list[i
             process.stdin.write(json.dumps(config.build_test(servers, ports)).encode())
             process.stdin.close()
             deadline = time.monotonic() + 10
-            while not _listening(ports[-1]):
+            while not all(map(_listening, ports)):  # xray opens them in no fixed order
                 if process.poll() is not None:
                     output.seek(0)
                     raise CoreError(last_line(output.read()))
@@ -120,6 +128,17 @@ def _exit_ip(port: int) -> str | None:
         return None
 
 
+def online(port: int) -> str | None:
+    """The exit IP according to the first check site that answers through this port, or None if neither does."""
+    for url in config.CHECK_URLS:
+        try:
+            with _get(port, url, 8) as response:
+                return str(ipaddress.ip_address(response.read(100).decode().strip()))
+        except (OSError, http.client.HTTPException, ValueError):
+            pass
+    return None
+
+
 def delays(home: Path, xray: Path, servers: list[Server]) -> Iterator[tuple[Server, int | None]]:
     """Yield (server, milliseconds or None) as results arrive. Raises Stopped after cancel()."""
     return _each(home, xray, servers, _delay)
@@ -130,6 +149,11 @@ def exit_ips(
 ) -> Iterator[tuple[Server, str | None]]:
     """Yield (server, the IP address websites see or None), like delays()."""
     return _each(home, xray, servers, _exit_ip, workers=16 if parallel else 1)
+
+
+def checks(home: Path, xray: Path, servers: list[Server]) -> Iterator[tuple[Server, str | None]]:
+    """Yield (server, exit IP or None if it is down), like delays()."""
+    return _each(home, xray, servers, online, workers=BATCH)
 
 
 def _each(
@@ -151,6 +175,8 @@ def _batch(
                 if _cancelled.is_set():
                     return  # the server didn't fail, its test was stopped
                 yield jobs[job], job.result()
+    except CannotRun:
+        raise
     except CoreError:
         # One server with settings xray rejects stops the whole batch: split to isolate it.
         if _cancelled.is_set():

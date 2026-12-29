@@ -66,6 +66,7 @@ def install(home: Path, progress=lambda text: None) -> str:
                         progress(f"Downloading xray {version}: {f.tell() * 100 // total}%")
             if sha.hexdigest() != digest[1]:
                 raise CoreError("The xray download is corrupted: checksum mismatch")
+            progress(f"Installing xray {version}")
             _extract(f, home)
     except OSError as e:
         raise CoreError(f"Could not install xray: {e}") from e

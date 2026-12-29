@@ -1,10 +1,12 @@
 """The Textual UI. It only starts, stops and watches the background xray (see daemon.py)."""
 
 import logging
-import logging.handlers
 import re
+import sys
 import threading
 import time
+from collections.abc import Callable
+from concurrent.futures import Future, wait
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -29,7 +31,7 @@ from textual.widgets import (
     TextArea,
 )
 
-from . import config, core, daemon, links, probe, purity, stats, store, subs
+from . import config, core, daemon, keeper, links, probe, purity, stats, store, subs
 from .links import Server
 
 log = logging.getLogger("v2rayx")
@@ -41,6 +43,7 @@ LOG_FILES = {
     "Connections": "access.log",
     "xray startup": "stdout.log",
     "v2rayx": "v2rayx.log",
+    "Always-connect": "keeper.log",
 }
 LEVELS = ["debug", "info", "warning", "error"]
 
@@ -153,6 +156,7 @@ class V2rayxApp(App):
         Binding("u", "update_subs", "Update"),
         Binding("x", "delete", "Delete"),
         # These have buttons on screen, which leaves room for the rest in an 80-column footer.
+        Binding("A", "connect('always')", show=False),
         Binding("t", "test_delay", show=False),
         Binding("s", "test_speed", show=False),
         Binding("S", "test_all_speeds", show=False),
@@ -168,19 +172,13 @@ class V2rayxApp(App):
         self.home = home
         self.data = store.load_data(home)
         self.settings = self.data["settings"]
-        self.servers: list[Server] = []
-        for item in self.data["links"]:
-            try:
-                self.servers.append(links.parse(item["link"], item["sub"]))
-            except ValueError as e:
-                log.warning("Skipping a saved server: %s", e)
+        self.servers = store.servers(self.data)
         self.delays: dict[str, int | None] = {}
         self.speeds: dict[str, float | None] = {}
         self.purity: dict[str, dict | None] = {}
         self.busy = ""
         self.closing = threading.Event()
         self.quitting = False
-        self.launching = threading.Lock()  # so quitting can't miss an xray that is just starting
         self.state: dict | None = None  # the running connection, if any
         self.sample: tuple[str, float, int, int] | None = None  # run, time, up, down
         self.saved_at = 0.0
@@ -215,6 +213,12 @@ class V2rayxApp(App):
                         yield Button("Check IP purity (p)", action="app.check_purity", compact=True)
                         yield Button(
                             "Stop (Esc)", action="app.stop_tests", compact=True, id="stop", disabled=True
+                        )
+                        yield Button(
+                            "Always-connect (A)",
+                            action="app.connect('always')",
+                            compact=True,
+                            tooltip="Check the connection all the time, and switch when a server is down",
                         )
                 yield DataTable(id="servers", cursor_type="row", zebra_stripes=True)
             with TabPane("Subscriptions", id="subs-tab"):
@@ -287,7 +291,8 @@ class V2rayxApp(App):
         self.query_one("#servers").focus()
         self.watch_xray()
         self.set_interval(1, self.refresh_log)
-        if self.settings["auto_connect"] and self.servers and not daemon.running(self.home):
+        connected = daemon.running(self.home) or keeper.wanted(self.home)
+        if self.settings["auto_connect"] and self.servers and not connected:
             self.action_connect("fastest")
 
     def on_unmount(self) -> None:
@@ -322,6 +327,30 @@ class V2rayxApp(App):
 
     def progress(self, text: str) -> None:
         self.call_from_thread(self.set_busy, text)
+
+    def download(self, job: Callable):
+        """Run job(report) in a daemon thread, so Esc and quitting never wait for the network."""
+        future, stopped, latest = Future(), threading.Event(), [""]
+
+        def report(text: str) -> None:
+            if stopped.is_set():
+                raise probe.Stopped
+            latest[0] = text
+
+        def run() -> None:
+            try:
+                future.set_result(job(report))
+            except BaseException as e:  # noqa: BLE001
+                future.set_exception(e)
+
+        threading.Thread(target=run, daemon=True).start()
+        while not wait([future], 0.1).done:
+            if probe.cancelled():
+                stopped.set()
+                raise probe.Stopped
+            if latest[0]:
+                self.progress(latest[0])
+        return future.result()
 
     def save(self) -> None:
         self.data["links"] = [{"link": s.link, "sub": s.sub} for s in self.servers]
@@ -405,7 +434,7 @@ class V2rayxApp(App):
         path = core.binary(self.home, self.settings)
         if path is None:
             self.progress("Downloading xray…")
-            version = core.install(self.home, self.progress)
+            version = self.download(lambda report: core.install(self.home, report))
             self.say(f"Installed xray {version}")
             path = core.binary(self.home, self.settings)
         return path
@@ -424,19 +453,19 @@ class V2rayxApp(App):
             if mode == "manual":
                 pool = [server]
             else:
-                pool = self.measure(xray, servers)[:POOL_SIZE]
+                pool = self.measure(xray, servers)[: 1 if mode == "always" else POOL_SIZE]
                 if not pool:
                     raise core.CoreError("No server responded")
+            if mode == "always":
+                self.call_from_thread(self.save)  # the keeper tries servers in this order, now fastest first
             self.progress("Starting xray…")
-            metrics_port = daemon.free_ports(1)[0]
-            cfg = config.build(pool, self.settings, mode, metrics_port, self.home)
-            info = {"mode": mode, "servers": {s.id: s.name for s in pool}}
-            with self.launching:
+            with keeper.switching(self.home):  # so quitting can't miss an xray that is just starting
                 if self.quitting:
                     raise probe.Stopped
-                daemon.start(self.home, xray, cfg, info)
+                keeper.connect(self.home, xray, pool, self.settings, mode)
+            keeper.ensure(self.home)
             self.say(f"Connected: {config.MODES[mode]}, {len(pool)} server{'s' if len(pool) > 1 else ''}")
-        except (core.CoreError, ValueError, OSError) as e:
+        except (core.CoreError, ValueError, OSError, daemon.psutil.Error) as e:
             self.say(str(e), error=not isinstance(e, probe.Stopped))
         finally:
             self.progress("")
@@ -461,9 +490,9 @@ class V2rayxApp(App):
     @work(thread=True)
     def disconnect_xray(self) -> None:
         try:
-            was_running = daemon.running(self.home)
-            daemon.stop(self.home)
-            self.say("Disconnected" if was_running else "Not connected")
+            was_on = daemon.running(self.home) or keeper.wanted(self.home)
+            keeper.disconnect(self.home)
+            self.say("Disconnected" if was_on else "Not connected")
         except (OSError, daemon.psutil.Error) as e:
             self.say(f"Could not stop xray: {e}", error=True)
         finally:
@@ -487,8 +516,7 @@ class V2rayxApp(App):
     @work(thread=True)
     def quit_completely(self) -> None:
         try:
-            with self.launching:
-                daemon.stop(self.home)
+            keeper.disconnect(self.home)
         except (OSError, daemon.psutil.Error) as e:
             self.quitting = False
             self.say(f"Could not stop xray: {e}", error=True)
@@ -500,15 +528,24 @@ class V2rayxApp(App):
     def watch_xray(self) -> None:
         """Poll the background xray once a second. This is also how a new TUI finds a running one."""
         while not self.closing.is_set():
-            state = daemon.running(self.home)
-            now = total = None
-            if state:
-                save = time.monotonic() - self.saved_at > SAVE_EVERY
-                now, total = stats.record(self.home, state, save)
-                if save:
-                    self.saved_at = time.monotonic()
-            else:
-                total = store.load(self.home / "totals.json", {"up": 0, "down": 0})
+            try:
+                keeper.ensure(self.home)
+            except (OSError, core.CoreError) as e:
+                log.warning("%s", e)
+            try:
+                state = daemon.running(self.home)
+                now = total = None
+                if state:
+                    save = time.monotonic() - self.saved_at > SAVE_EVERY
+                    if save:
+                        self.saved_at = time.monotonic()  # also after a failure, to keep showing the status
+                    now, total = stats.record(self.home, state, save)
+                else:
+                    total = store.load(self.home / "totals.json", {"up": 0, "down": 0})
+            except OSError as e:
+                log.warning("Could not update the traffic totals: %s", e)
+                self.closing.wait(1)
+                continue
             try:
                 self.call_from_thread(self.show_status, state, now, total)
             except RuntimeError:  # the app is closing
@@ -516,7 +553,9 @@ class V2rayxApp(App):
             self.closing.wait(1)
 
     def show_status(self, state: dict | None, now: dict | None, total: dict) -> None:
-        if self.state and not state and not self.busy and not self.quitting:
+        # daemon.stop() deletes the PID file, so one that is left means xray died by itself.
+        died = self.state and not state and (self.home / "xray.pid").exists()
+        if died and not self.busy and not self.quitting:
             self.say("xray stopped unexpectedly. See the Logs tab.", error=True)
         changed = (self.state or {}).get("run") != (state or {}).get("run")
         self.state = state
@@ -541,6 +580,8 @@ class V2rayxApp(App):
                 session = ""
         else:
             title, session = "Not connected", ""
+            if keeper.wanted(self.home):
+                title += " · looking for a server that works"
         self.query_one("#state", Static).update(title)
         self.query_one("#speed", Static).update(speed)
         self.query_one("#total", Static).update(
@@ -550,7 +591,7 @@ class V2rayxApp(App):
     @staticmethod
     def describe(state: dict, now: dict | None) -> str:
         names = state["servers"]
-        if state["mode"] == "manual":
+        if state["mode"] in config.ONE_SERVER:
             return next(iter(names.values()))
         seen = now["observatory"] if now else {}
         alive = {tag: s["delay"] for tag, s in seen.items() if s.get("alive")}
@@ -640,7 +681,9 @@ class V2rayxApp(App):
                 raise core.CoreError("No server responded")
             self.progress("Asking proxycheck.io…")
             details = ""
-            for ip, result in purity.check(list(users), self.settings["purity_key"], port):
+            results = purity.check(list(users), self.settings["purity_key"], port)
+            while found := self.download(lambda _: next(results, None)):
+                ip, result = found
                 if result:
                     about = " · ".join([", ".join(result["flags"]), *result["about"]])
                     details = f"{ip}: purity {result['score']}/100 · {about}"
@@ -693,19 +736,24 @@ class V2rayxApp(App):
     @work(thread=True)
     def update_subs(self, urls: list[str]) -> None:
         port = self.state["port"] if self.state else None
-        for url in urls:
-            # Show only the host: the rest of the URL usually contains a private token.
-            name = urlsplit(url).hostname or "subscription"
-            try:
-                servers, errors = subs.fetch(url, port)
-            except ValueError as e:
-                self.say(f"{name}: {e}. Its saved servers are unchanged.", error=True)
-                continue
-            self.call_from_thread(self.finish_sub, url, name, servers)
-            self.say(f"{name}: {len(servers)} servers" + (f", {len(errors)} skipped" if errors else ""))
-            for error in errors:
-                log.warning("%s: skipped %s", name, error)
-        self.progress("")
+        try:
+            for url in urls:
+                name = "subscription"
+                try:
+                    # Show only the host: the rest of the URL usually contains a private token.
+                    name = urlsplit(url).hostname or name
+                    servers, errors = self.download(lambda _, url=url: subs.fetch(url, port))
+                except ValueError as e:
+                    self.say(f"{name}: {e}. Its saved servers are unchanged.", error=True)
+                    continue
+                self.call_from_thread(self.finish_sub, url, name, servers)
+                self.say(f"{name}: {len(servers)} servers" + (f", {len(errors)} skipped" if errors else ""))
+                for error in errors:
+                    log.warning("%s: skipped %s", name, error)
+        except probe.Stopped as e:
+            self.say(str(e))
+        finally:
+            self.progress("")
 
     def finish_sub(self, url: str, name: str, servers: list[Server]) -> None:
         others = [s for s in self.servers if s.sub != url]
@@ -716,8 +764,8 @@ class V2rayxApp(App):
             sub = {"url": url, "name": name}
             self.data["subs"].append(sub)
         sub["updated"] = time.strftime("%Y-%m-%d %H:%M")
+        self.show_servers()  # also sorts them, so save() must come after it
         self.save()
-        self.show_servers()
         self.show_subs()
 
     @work
@@ -725,6 +773,9 @@ class V2rayxApp(App):
         if self.query_one("#tabs", TabbedContent).active == "subs-tab":
             url = self.selected_key(self.query_one("#subs", DataTable))
             if not url:
+                return
+            if self.busy:  # an update that is running would add it again
+                self.notify(f"Still working: {self.busy}", severity="warning", markup=False)
                 return
             name = next(s["name"] for s in self.data["subs"] if s["url"] == url)
             if await self.push_screen_wait(ConfirmScreen(f"Delete {name} and all its servers?")):
@@ -768,7 +819,7 @@ class V2rayxApp(App):
 
     @on(Button.Pressed, "#update-xray")
     def update_xray(self) -> None:
-        if self.state:
+        if self.state or keeper.wanted(self.home):
             self.say("Disconnect before updating xray", error=True)
         elif self.begin("Updating xray…"):
             self.install_xray()
@@ -776,9 +827,10 @@ class V2rayxApp(App):
     @work(thread=True)
     def install_xray(self) -> None:
         try:
-            self.say(f"Installed xray {core.install(self.home, self.progress)}")
+            version = self.download(lambda report: core.install(self.home, report))
+            self.say(f"Installed xray {version}")
         except (core.CoreError, OSError) as e:
-            self.say(str(e), error=True)
+            self.say(str(e), error=not isinstance(e, probe.Stopped))
         finally:
             self.progress("")
 
@@ -809,16 +861,14 @@ class V2rayxApp(App):
         self.refresh_log()
 
 
-def set_up_logging(home: Path) -> None:
-    home.mkdir(parents=True, exist_ok=True, mode=0o700)
-    handler = logging.handlers.RotatingFileHandler(
-        home / "v2rayx.log", maxBytes=1_000_000, backupCount=2, encoding="utf-8"
-    )
-    handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
-    log.addHandler(handler)
-    log.setLevel(logging.INFO)
-
-
 def main() -> None:
-    set_up_logging(store.HOME)
-    V2rayxApp().run()
+    if sys.argv[1:] == ["--always"]:  # without the TUI, for cron or systemd
+        keeper.main(store.HOME)
+        return
+    store.set_up_logging(store.HOME, "v2rayx.log")
+    try:
+        lock = store.lock(store.HOME)
+    except OSError:  # two windows would overwrite each other's data.json
+        sys.exit("v2rayx is already open in another window.")
+    with lock:
+        V2rayxApp().run()

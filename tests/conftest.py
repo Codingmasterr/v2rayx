@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from v2rayx import core, daemon, probe, store
+from v2rayx import core, daemon, keeper, probe, store
 
 CACHE = Path(__file__).parent.parent / ".xray"
 UUID = "b831381d-6324-4d53-ad4f-8cda48b30811"
@@ -27,7 +27,7 @@ def home(tmp_path, xray):
     for name in ("geoip.dat", "geosite.dat"):
         shutil.copy(xray.parent / name, tmp_path)
     yield tmp_path
-    daemon.stop(tmp_path)
+    keeper.disconnect(tmp_path)
 
 
 @pytest.fixture

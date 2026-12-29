@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 v2rayx is a terminal UI V2Ray client: a [Textual](https://textual.textualize.io) front end that drives an [`XTLS/Xray-core`](https://github.com/XTLS/Xray-core) process running in the background. It must work on Linux, macOS and Windows, and will be published to PyPI as `v2rayx`.
 
-Required features: subscription management, upload/download speed and totals, load balancing, auto-connect to the fastest server, speed test, real delay, IP purity check, extensive logging, and routing with `geoip.dat`/`geosite.dat`.
+Required features: subscription management, upload/download speed and totals, load balancing, auto-connect to the fastest server, auto-always-connect, speed test, real delay, IP purity check, extensive logging, and routing with `geoip.dat`/`geosite.dat`.
 
 ## Commands
 
@@ -31,8 +31,9 @@ Data flows one way: subscription URL → share links (`vless://`, `vmess://`, `t
 - **One main xray process** (`daemon.py`) carries user traffic and outlives the TUI. Delay and speed tests (`probe.py`) use a separate short-lived xray with one local port per server, killed when the test ends or the TUI exits.
 - **Every change restarts xray** with a newly generated config. The config is validated first, so a bad one leaves the current connection alone. xray's control API is not used.
 - **Fastest and Balanced use a pool of the 10 quickest servers** from a delay test, not the whole list.
-- **Share links are the stored form** of a server (`data.json`); they are parsed again at startup, so parser fixes apply to saved servers. A server's ID is a hash of its link without the name.
-- **In `app.py`, blocking work runs in thread workers** and touches widgets only through `call_from_thread`. `begin()` and `progress("")` guard against two operations running at once.
+- **Auto-always-connect** (`keeper.py`) is a second background process, because the check must go on without the TUI. It requests `config.CHECK_URLS` through the user's port and, when neither answers twice in a row, connects to the first server that passes the same check. It never replaces a connection unless it has found a server that works. It reads servers and settings from `data.json` at every switch, so changed settings also apply then. A rule placed before the user's sends the check sites through the server; otherwise a `direct` rule could hide that it is down.
+- **Share links are the stored form** of a server (`data.json`); they are parsed again at startup, so parser fixes apply to saved servers. A server's ID is a hash of its link without the name (for VMess, of the decoded data without `ps`).
+- **In `app.py`, blocking work runs in thread workers** and touches widgets only through `call_from_thread`. Wrap network requests in `download()`, so Esc and quitting don't wait for them. `begin()` and `progress("")` guard against two operations running at once.
 - **Speed tests of all servers run one at a time by default**, because parallel downloads share the connection and make every server look slow. Tests of several servers share one xray (`_each`), so their ports can't clash. `probe.cancel()` stops tests, and `begin()` resets it.
 - **IP purity** (`purity.py`): find each server's exit IP through that server, then ask proxycheck.io about all distinct IPs directly. It refuses keyless requests that come through a proxy, so bypass the system proxy too, which users are told to point at v2rayx. Put the IPs in the URL path: a keyless POST with `ips=` silently checks the sender's own IP instead, so accept only answers about IPs that were asked for. Its terms require apps to query it directly and let users enter their own key.
 - **Real delay** is the time of an HTTP request made through the proxy (e.g. `https://www.gstatic.com/generate_204`), not an ICMP or TCP ping to the server.
@@ -41,16 +42,19 @@ Data flows one way: subscription URL → share links (`vless://`, `vmess://`, `t
 
 ## Background process and PID file
 
-The TUI and xray have independent lifetimes. Sending the TUI to the background (`z`), closing the terminal or a crash leaves xray running, and the next launch reattaches to it. Only disconnect (`d`) and quit (`q`) stop it. Quit takes the `launching` lock, so it can't miss an xray that is just starting.
+The TUI and xray have independent lifetimes. Sending the TUI to the background (`z`), closing the terminal or a crash leaves xray running, and the next launch reattaches to it. Only disconnect (`d`) and quit (`q`) stop it.
 
 - **Files:** `xray.pid` holds only the PID. `state.json` beside it holds what a new TUI needs to reattach: binary path, ports, mode and servers. Everything lives in the `platformdirs` data directory; functions take it as `home` so tests can use a temporary one.
+- **Starting or stopping xray needs `keeper.switching()`**, a lock file shared by the TUI and the keeper. It also keeps quitting from missing an xray that is just starting.
+- **The keeper has no PID file.** The file `always` means the mode is on, and the keeper exits when it is gone. While it runs it holds `keeper.lock`, so `ensure()` can tell when to start one, also after a reboot or crash.
+- **The process that started xray must reap it** (the thread at the end of `daemon.start()`). Otherwise it becomes a zombie when the other process stops it, and `psutil` waits for it until the timeout.
 - **Verify the PID before trusting or killing it.** PIDs are reused, and users may run their own xray. The process must have both the recorded binary path and our exact arguments (`daemon.ARGS`). Otherwise the PID file is stale: delete it and kill nothing.
 - **Never use `os.kill(pid, 0)` to check liveness.** On Windows it does not probe the process: 0 is `CTRL_C_EVENT`, and most other values kill it. Use `psutil`.
 - **Launching detached:** `start_new_session=True` on Linux and macOS; `creationflags=DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP` on Windows.
 - **No pipes for output.** They break when the TUI exits. Set `log.access` and `log.error` to files, redirect stdout/stderr to a file, and have the TUI tail those files. Writing the config to stdin and closing it is fine.
 - **Stopping:** `terminate()`, wait, then `kill()`. On Windows `terminate()` is already a hard kill, so read the final traffic counters first.
 - **Traffic totals:** xray keeps counting while the TUI is closed. On reattach, add only the difference from the last saved counters. Traffic since the last save is lost if xray dies while the TUI is closed.
-- **Server choice must not depend on the TUI.** xray's own `observatory` and balancer keep choosing while it is closed.
+- **Server choice must not depend on the TUI.** xray's own `observatory` and balancer, or the keeper, keep choosing while it is closed.
 
 ## Platform differences
 

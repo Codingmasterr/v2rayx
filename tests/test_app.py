@@ -1,13 +1,18 @@
 import asyncio
+import base64
 import http.server
+import io
+import json
 import threading
 import time
 
+import psutil
 import pytest
 from textual.widgets import Button, DataTable, Input, Static, Switch, TabbedContent, TextArea
 
-from v2rayx import core, daemon, probe, purity, store, subs
+from v2rayx import core, daemon, keeper, probe, purity, store, subs
 from v2rayx.app import V2rayxApp, filter_log
+from v2rayx.links import parse
 
 
 @pytest.fixture
@@ -136,6 +141,51 @@ async def test_background_keeps_xray_and_quit_stops_it(app, home, links):
         await pilot.click(button(a, "quit"))
         await until(pilot, lambda: a._exit)
     assert daemon.running(home) is None
+
+
+async def test_always_connect_works_without_the_tui(app, home, links):
+    a = app()
+    async with a.run_test(size=(80, 24)) as pilot:
+        await add(pilot, "\n".join(["ss://YWVzLTI1Ni1nY206cHc@127.0.0.1:1#dead", *links]))
+        await pilot.click(button(a, "Always-connect"))
+        await until(pilot, lambda: a.state and not a.busy)
+        assert text(a, "#state").startswith("Connected · Auto-always-connect · ")
+        assert len(a.state["servers"]) == 1 and keeper.running(home)
+        assert store.servers(store.load_data(home))[-1].name == "dead", "the fastest are tried first"
+        await pilot.press("z")
+        await until(pilot, lambda: a._exit)
+
+    before = daemon.running(home)["run"]
+    psutil.Process(int((home / "xray.pid").read_text())).kill()
+    deadline = time.monotonic() + 20
+    while (daemon.running(home) or {"run": before})["run"] == before:
+        assert time.monotonic() < deadline, (home / "keeper.log").read_text()
+        await asyncio.sleep(0.1)
+
+    a = app()
+    async with a.run_test(size=(130, 32)) as pilot:
+        await until(pilot, lambda: a.state)
+        await pilot.press("d")
+        await until(pilot, lambda: not a.busy and a.state is None)
+        assert messages(a) == ["Disconnected"]
+        await until(pilot, lambda: not keeper.running(home))
+    assert daemon.running(home) is None
+
+
+async def test_always_connect_resumes_after_a_reboot(app, home, links):
+    data = store.load_data(home)
+    data["settings"]["auto_connect"] = True  # must not replace the mode with Fastest
+    data["links"] = [{"link": links[0], "sub": ""}]
+    store.save(home / "data.json", data)
+    (home / "always").touch()
+    a = app()
+    async with a.run_test(size=(130, 32)) as pilot:
+        await until(pilot, lambda: "looking for a server" in text(a, "#state"))
+        await until(pilot, lambda: a.state)
+        assert a.state["mode"] == "always"
+        await pilot.press("q")
+        await until(pilot, lambda: a._exit)
+    assert not daemon.running(home) and not keeper.wanted(home)
 
 
 async def test_quitting_while_connecting_does_not_leave_xray(app, home, links, monkeypatch):
@@ -271,6 +321,122 @@ async def test_updates_while_closing_are_ignored(app):
         pass
     a._loop = asyncio.get_running_loop()
     await asyncio.to_thread(a.call_from_thread, a.show_status, None, None, {"up": 0, "down": 0})
+
+
+def messages(app):
+    return [n.message for n in app._notifications]
+
+
+async def test_only_an_unexpected_stop_is_an_error(app, home, links):
+    a = app()
+    async with a.run_test(size=(130, 32)) as pilot:
+        await add(pilot, links[0])
+        for unexpected in (False, True):
+            await pilot.press("c")
+            await until(pilot, lambda: a.state and not a.busy)
+            if unexpected:
+                psutil.Process(int((home / "xray.pid").read_text())).kill()
+            else:
+                await pilot.press("d")
+            await until(pilot, lambda: a.state is None and not a.busy)
+            assert any("unexpectedly" in m for m in messages(a)) == unexpected
+
+
+async def test_bad_subscription_urls_do_not_crash_or_leak(app):
+    a = app()
+    async with a.run_test(size=(130, 32)) as pilot:
+        for url in (
+            "http://[::1/SECRET",
+            "http://user:SECRET@127.0.0.1/",
+            "http://127.0.0.1:1/?t=SECRET&n=a b",
+        ):
+            before = len(messages(a))
+            await add(pilot, url)
+            await until(pilot, lambda n=before: len(messages(a)) > n and not a.busy)
+        assert "SECRET" not in " ".join(messages(a))
+
+
+async def test_downloads_stop_and_block_deleting(app, home, links, monkeypatch):
+    started, go = threading.Event(), threading.Event()
+
+    def fetch(url, port):
+        started.set()
+        go.wait(30)
+        return [parse(links[0], url)], []
+
+    monkeypatch.setattr(subs, "fetch", fetch)
+    data = store.load_data(home)
+    data["subs"] = [{"url": "http://a/", "name": "a", "updated": ""}]
+    store.save(home / "data.json", data)
+    a = app()
+    async with a.run_test(size=(130, 32)) as pilot:
+        a.query_one(TabbedContent).active = "subs-tab"
+        await pilot.pause()
+        await pilot.press("u")
+        await until(pilot, started.is_set)
+        await pilot.press("x")
+        await pilot.pause()
+        assert len(a.screen_stack) == 1 and a.data["subs"]
+        await pilot.press("escape")
+        await until(pilot, lambda: not a.busy, timeout=3)
+    go.set()
+    assert not a.servers
+
+
+async def test_saved_servers_that_differ_only_in_name_load_once(app, home):
+    def link(name):
+        raw = {"add": "a.com", "port": 1, "id": "x", "ps": name}
+        return "vmess://" + base64.b64encode(json.dumps(raw).encode()).decode()
+
+    data = store.load_data(home) | {"links": [{"link": link(n), "sub": ""} for n in "ab"]}
+    store.save(home / "data.json", data)
+    a = app()
+    async with a.run_test():
+        assert [s.name for s in a.servers] == ["a"]
+
+
+async def test_full_disk_does_not_close_the_app(app, home, links, monkeypatch):
+    a, calls, real = app(), [], store.save
+
+    def full(path, data):
+        if path.name == "totals.json":
+            calls.append(path)
+            raise OSError("No space left on device")
+        real(path, data)
+
+    monkeypatch.setattr(store, "save", full)
+    async with a.run_test(size=(130, 32)) as pilot:
+        await add(pilot, links[0])
+        await pilot.press("c")
+        await until(pilot, lambda: calls and a.state and not a.busy)
+        await pilot.press("d")
+        await until(pilot, lambda: a.state is None and not a.busy)
+
+
+async def test_failure_to_stop_the_old_xray_is_shown(app, links, monkeypatch):
+    def start(*_):
+        raise psutil.AccessDenied(1)
+
+    monkeypatch.setattr(daemon, "start", start)
+    a = app()
+    async with a.run_test(size=(130, 32)) as pilot:
+        await add(pilot, links[0])
+        await pilot.press("c")
+        await until(pilot, lambda: len(messages(a)) == 2 and not a.busy)
+
+
+def test_block_page_is_retried_through_the_proxy(links, monkeypatch):
+    class Opener:
+        def __init__(self, body):
+            self.body = body
+
+        def open(self, *_, **__):
+            return io.BytesIO(self.body)
+
+    bodies = [b"<html>blocked</html>", b"\xef\xbb\xbf" + links[0].encode()]  # with a byte order mark
+    monkeypatch.setattr(subs, "openers", lambda _: map(Opener, bodies))
+    servers, errors = subs.fetch("http://a/", 1)
+    assert [s.name for s in servers] == ["ss"] and not errors
 
 
 def test_log_filter():
