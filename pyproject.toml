@@ -1,0 +1,45 @@
+[project]
+name = "v2rayx"
+version = "0.1.0"
+description = "Terminal UI V2Ray client powered by xray-core"
+readme = "README.md"
+license = "GPL-3.0-or-later"
+license-files = ["LICENSE"]
+authors = [
+    { name = "aryakvn" }
+]
+requires-python = ">=3.10"
+dependencies = [
+    "platformdirs>=4.12.4",
+    "psutil>=7.2.2",
+    "textual>=8.2.8",
+]
+
+[project.urls]
+Repository = "https://github.com/codingmasterr/v2rayx"
+Issues = "https://github.com/codingmasterr/v2rayx/issues"
+
+[project.scripts]
+v2rayx = "v2rayx.app:main"
+
+[build-system]
+requires = ["uv_build>=0.12.15,<0.13.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+    "ruff>=0.17.8",
+    "textual-dev>=1.8.0",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+line-length = 110
+
+[tool.ruff.lint]
+ignore = ["RUF012"] # Textual's BINDINGS are meant to be plain class attributes
