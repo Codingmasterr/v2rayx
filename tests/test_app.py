@@ -45,7 +45,7 @@ def sub_url(links):
 async def until(pilot, condition, timeout=20):
     deadline = time.monotonic() + timeout
     while not condition():
-        assert time.monotonic() < deadline, f"timed out; busy: {pilot.app.busy!r}"
+        assert time.monotonic() < deadline, f"timed out; busy: {pilot.app.busy!r}, {messages(pilot.app)}"
         await pilot.pause(0.05)
 
 
@@ -148,7 +148,8 @@ async def test_always_connect_works_without_the_tui(app, home, links):
     async with a.run_test(size=(80, 24)) as pilot:
         await add(pilot, "\n".join(["ss://YWVzLTI1Ni1nY206cHc@127.0.0.1:1#dead", *links]))
         await pilot.click(button(a, "Always-connect"))
-        await until(pilot, lambda: a.state and not a.busy)
+        # Windows needs seconds to notice each closed port, and to start the keeper.
+        await until(pilot, lambda: a.state and not a.busy, timeout=60)
         assert text(a, "#state").startswith("Connected · Auto-always-connect · ")
         assert len(a.state["servers"]) == 1 and keeper.running(home)
         assert store.servers(store.load_data(home))[-1].name == "dead", "the fastest are tried first"
@@ -170,6 +171,25 @@ async def test_always_connect_works_without_the_tui(app, home, links):
         assert messages(a) == ["Disconnected"]
         await until(pilot, lambda: not keeper.running(home))
     assert daemon.running(home) is None
+
+
+async def test_status_does_not_wait_for_the_keeper(app, links, monkeypatch):
+    starting, go = threading.Event(), threading.Event()
+
+    def ensure(home):
+        if keeper.wanted(home):
+            starting.set()
+            go.wait(20)
+
+    monkeypatch.setattr(keeper, "ensure", ensure)
+    a = app()
+    async with a.run_test(size=(130, 32)) as pilot:
+        await add(pilot, links[0])
+        await pilot.press("A")
+        await until(pilot, starting.is_set)
+        await until(pilot, lambda: a.state, timeout=5)
+        go.set()
+        await until(pilot, lambda: not a.busy)
 
 
 async def test_always_connect_resumes_after_a_reboot(app, home, links):

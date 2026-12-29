@@ -529,10 +529,6 @@ class V2rayxApp(App):
         """Poll the background xray once a second. This is also how a new TUI finds a running one."""
         while not self.closing.is_set():
             try:
-                keeper.ensure(self.home)
-            except (OSError, core.CoreError) as e:
-                log.warning("%s", e)
-            try:
                 state = daemon.running(self.home)
                 now = total = None
                 if state:
@@ -550,6 +546,10 @@ class V2rayxApp(App):
                 self.call_from_thread(self.show_status, state, now, total)
             except RuntimeError:  # the app is closing
                 return
+            try:  # after showing the status, because starting it can take seconds
+                keeper.ensure(self.home)
+            except (OSError, core.CoreError) as e:
+                log.warning("%s", e)
             self.closing.wait(1)
 
     def show_status(self, state: dict | None, now: dict | None, total: dict) -> None:
