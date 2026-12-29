@@ -5,6 +5,7 @@ import io
 import json
 import threading
 import time
+from types import SimpleNamespace
 
 import psutil
 import pytest
@@ -168,7 +169,7 @@ async def test_always_connect_works_without_the_tui(app, home, links):
         await until(pilot, lambda: a.state)
         await pilot.press("d")
         await until(pilot, lambda: not a.busy and a.state is None)
-        assert messages(a) == ["Disconnected"]
+        await until(pilot, lambda: messages(a) == ["Disconnected"], 3)
         await until(pilot, lambda: not keeper.running(home))
     assert daemon.running(home) is None
 
@@ -338,7 +339,9 @@ async def test_quitting_during_a_test_is_quick_and_leaves_nothing(app):
 async def test_updates_while_closing_are_ignored(app):
     a = app()
     async with a.run_test():
-        pass
+        pane = a.query_one("#subs-tab")
+    a.focus_tab(SimpleNamespace(pane=pane))
+    a.refresh_log()
     a._loop = asyncio.get_running_loop()
     await asyncio.to_thread(a.call_from_thread, a.show_status, None, None, {"up": 0, "down": 0})
 
@@ -359,7 +362,8 @@ async def test_only_an_unexpected_stop_is_an_error(app, home, links):
             else:
                 await pilot.press("d")
             await until(pilot, lambda: a.state is None and not a.busy)
-            assert any("unexpectedly" in m for m in messages(a)) == unexpected
+            await pilot.pause()  # messages appear a moment after the status changes
+            await until(pilot, lambda x=unexpected: any("unexpectedly" in m for m in messages(a)) == x, 3)
 
 
 async def test_bad_subscription_urls_do_not_crash_or_leak(app):

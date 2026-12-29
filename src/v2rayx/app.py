@@ -839,7 +839,8 @@ class V2rayxApp(App):
     @on(Select.Changed, "#log-file, #log-min")
     @on(Input.Changed, "#log-search")
     def refresh_log(self) -> None:
-        if self.query_one("#tabs", TabbedContent).active != "logs-tab":
+        # While closing, the widgets may already be removed.
+        if not self.is_running or self.query_one("#tabs", TabbedContent).active != "logs-tab":
             return
         view = self.query_one("#log", Log)
         name = self.query_one("#log-file", Select).value
@@ -856,7 +857,7 @@ class V2rayxApp(App):
 
     @on(TabbedContent.TabActivated)
     def focus_tab(self, event: TabbedContent.TabActivated) -> None:
-        if event.pane.id in ("servers-tab", "subs-tab"):
+        if self.is_running and event.pane.id in ("servers-tab", "subs-tab"):
             event.pane.query_one(DataTable).focus()
         self.refresh_log()
 
