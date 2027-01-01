@@ -60,4 +60,5 @@ def record(home: Path, state: dict, save: bool = True) -> tuple[dict | None, dic
     if save:
         store.save(path, result)
         history.record(home, state, now)
+        history.record_connections(home, state)
     return now, result

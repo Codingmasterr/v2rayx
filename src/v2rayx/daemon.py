@@ -12,7 +12,7 @@ from pathlib import Path
 
 import psutil
 
-from . import stats, store
+from . import history, stats, store
 from .core import CoreError, environment
 
 ARGS = ["run", "-c", "stdin:"]
@@ -58,7 +58,11 @@ def stop(home: Path) -> None:
             process.wait(5)
         except psutil.NoSuchProcess:
             pass
-    (home / "xray.pid").unlink(missing_ok=True)
+    (home / "xray.pid").unlink(missing_ok=True)  # first: with it there, the TUI would report a crash
+    # Also if xray was not running: after a crash or reboot, its log has connections that were never counted.
+    # shortcut: at most 50 MB, so stopping stays quick; raise it if a busy week with v2rayx closed gets cut short.
+    if state := store.load(home / "state.json", None):
+        history.record_connections(home, state, chunks=10)
     (home / "state.json").unlink(missing_ok=True)
 
 

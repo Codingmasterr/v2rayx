@@ -184,8 +184,8 @@ Besides traffic, it has charts for running a shared or always-on connection:
 - **Server health:** how many checks each server answered, and its average and slowest delay. Fastest and Balanced check
   their servers while v2rayx is open, and Auto-always-connect always. Manual connections are not checked.
 - **Bandwidth:** average, 95th percentile (what many providers bill by) and peak, in 5-minute averages.
-- **Connections by device and top destinations**, divided into through a server, direct and blocked. They cover the
-  latest connection only, and at most its last 40,000 or so connections, because they are read from xray's log.
+- **Connections by device and top destinations**, divided into through a server, direct and blocked. They are
+  counted by the hour, so "Last hour" can begin up to an hour early.
 
 Good to know:
 
@@ -197,8 +197,10 @@ Good to know:
 - Traffic of [daemon mode](#daemon-mode) is not included.
 
 The history stays on your computer, in `history.sqlite3` in v2rayx's data directory (on Linux `~/.local/share/v2rayx`).
-It holds server names, amounts and check results, never the sites you visit: top destinations come from xray's
-`access.log`, which the Logs tab also shows. To erase the history, quit v2rayx and delete the file.
+Only your user account can read it.
+
+**Privacy:** it also holds which device connected to which site in each hour, until you erase it. Sites are stored as
+host names or IP addresses, never whole URLs. To erase the history, quit v2rayx and delete the file.
 
 ## IP purity
 

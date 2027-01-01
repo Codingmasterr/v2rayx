@@ -15,7 +15,7 @@ from textual.containers import Grid, Horizontal, Vertical, VerticalScroll
 from textual.widgets import Input, Select, Static, TabbedContent
 from textual.worker import get_current_worker
 
-from . import access, config, history
+from . import config, history
 from .stats import size
 
 PERIODS = {"Last hour": 3600, "Last 6 hours": 6 * 3600, "Last 24 hours": history.DAY}
@@ -33,7 +33,7 @@ COLUMN = 7  # width of a bar in the timeline, for labels such as "1.2 GB"
 TICKS = " ▁▂▃▄▅▆▇█"
 EMPTY = Text("No traffic recorded for this selection", "dim")
 NO_CHECKS = Text("No checks recorded. Fastest, Balanced and Auto-always-connect check their servers.", "dim")
-NO_LOG = Text("No connections in the log for this selection", "dim")
+NO_CONNECTIONS = Text("No connections recorded for this selection", "dim")
 NOT_PER_SERVER = Text("Clear the server name to see this", "dim")
 CARDS = {
     "by-server": "Traffic by server",
@@ -273,10 +273,6 @@ class Analytics(Vertical):
     def load(self, period: int, mode: str, search: str, full: int, half: int) -> None:
         try:
             data = history.summary(self.home, period, mode, search, full // COLUMN)
-            shown = {server for server, *_ in data["servers"]} if search else None
-            if mode and mode != data["last_mode"]:  # the log is only about the latest connection
-                shown = set()
-            data["log"] = access.connections(self.home, period, shown)
         except (sqlite3.Error, OSError) as e:
             data = f"Could not read the traffic history: {e}"
         if not get_current_worker().is_cancelled:  # a newer selection is loading
@@ -290,7 +286,7 @@ class Analytics(Vertical):
             return
         self.show_numbers(data, searching)
         servers = data["servers"]
-        step, log = data["step"], data["log"]
+        step = data["step"]
         charts = dict.fromkeys(CARDS, EMPTY)
         charts |= {
             "online": NOT_PER_SERVER
@@ -299,8 +295,8 @@ class Analytics(Vertical):
             "delays": NO_CHECKS,
             "failed": NO_CHECKS,
             "health": NO_CHECKS,
-            "devices": routes(log["devices"], half) if log["devices"] else NO_LOG,
-            "sites": routes(log["sites"], half) if log["sites"] else NO_LOG,
+            "devices": routes(data["devices"], half) if data["devices"] else NO_CONNECTIONS,
+            "sites": routes(data["sites"], half) if data["sites"] else NO_CONNECTIONS,
         }
         if not data["connections"]:
             charts["online"] = EMPTY
@@ -332,8 +328,8 @@ class Analytics(Vertical):
             else f": {percent(100 * data['uptime'])} of this period"
         )
         self.query_one("#online").border_title = CARDS["online"] + online
-        since = f", since {log['first'][5:16]}" if log["first"] else ""
-        for name, count in (("devices", log["device_count"]), ("sites", log["site_count"])):
+        since = time.strftime(", since %Y-%m-%d %H:%M", time.localtime(data["connections_since"] or 0))
+        for name, count in (("devices", data["device_count"]), ("sites", data["site_count"])):
             self.query_one(f"#{name}").border_title = (
                 f"{CARDS[name]} ({count} in total{since})" if count else CARDS[name]
             )

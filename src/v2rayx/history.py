@@ -1,6 +1,6 @@
 """Traffic history for the Analytics tab: how much went through each server, in steps of five minutes.
 
-It never holds which sites were visited.
+It also holds how often each device connected to each site, in steps of an hour.
 """
 
 import json
@@ -11,10 +11,14 @@ from collections import Counter
 from contextlib import closing
 from pathlib import Path
 
+from . import access
+
 log = logging.getLogger("v2rayx")
 
 BUCKET = 300  # seconds
+HOUR = 3600
 DAY = 86400
+LOG_CHUNK = 5_000_000  # bytes of the access log to add at once, about 40,000 connections
 DIRECT = "Direct"
 OTHER = "Other"  # blocked, or sent before xray counted it for a server
 STEPS = (
@@ -29,7 +33,7 @@ STEPS = (
     43200,
     *(DAY * n for n in (1, 2, 3, 4, 7, 14, 30, 90, 365)),
 )
-# shortcut: nothing is ever deleted. Heavy use adds tens of MB a year; merge old rows into hours if that matters.
+# shortcut: nothing is ever deleted. Heavy use adds tens of MB a year, a busy network hundreds; merge old rows into hours if that matters.
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs(run TEXT PRIMARY KEY, mode TEXT, started INTEGER, seen INTEGER, counters TEXT);
 CREATE TABLE IF NOT EXISTS traffic(
@@ -40,6 +44,11 @@ CREATE TABLE IF NOT EXISTS health(
     ts INTEGER, server TEXT, mode TEXT, name TEXT,
     checks INTEGER, failed INTEGER, delay INTEGER, slowest INTEGER, PRIMARY KEY(ts, server, mode)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS connections(
+    ts INTEGER, server TEXT, mode TEXT, name TEXT, device TEXT, site TEXT,
+    count INTEGER, PRIMARY KEY(ts, server, mode, device, site)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS logs(run TEXT PRIMARY KEY, position INTEGER);
 """
 
 
@@ -84,6 +93,53 @@ def record(home: Path, state: dict, now: dict, at: float | None = None) -> None:
         log.warning("Could not save the traffic history: %s", e)
 
 
+def record_connections(home: Path, state: dict, chunks: int = 1) -> None:
+    """Add what is new in the access log. Like record(), safe from several processes, and never fails."""
+    try:
+        while chunks and _add_log_chunk(home, state):
+            chunks -= 1
+    except (sqlite3.Error, OSError, ValueError) as e:
+        log.warning("Could not save the connections in the history: %s", e)
+
+
+def _add_log_chunk(home: Path, state: dict) -> bool:
+    """-> whether there may be more."""
+    path = home / "access.log"
+    if not path.exists():
+        return False
+    with closing(_open(home)) as db, db:
+        db.execute("BEGIN IMMEDIATE")  # the position must change together with the counts
+        row = db.execute("SELECT position FROM logs WHERE run=?", [state["run"]]).fetchone()
+        position = row[0] if row else 0
+        with path.open("rb") as f:
+            f.seek(position)
+            chunk = f.read(LOG_CHUNK)
+        new = chunk[: chunk.rfind(b"\n") + 1]  # xray may still be writing the last line
+        if not new:
+            return False
+        names = _names(state)
+        db.executemany(
+            "INSERT INTO connections VALUES(?,?,?,?,?,?,?) "
+            "ON CONFLICT DO UPDATE SET name=excluded.name, count=count+excluded.count",
+            [
+                (ts, server, state.get("mode", ""), name, device, site, count)
+                for (ts, device, site, tag), count in access.connections(
+                    new.decode("utf-8", "replace")
+                ).items()
+                for server, name in [names.get(tag, (OTHER, OTHER))]
+            ],
+        )
+        db.execute("INSERT OR REPLACE INTO logs VALUES(?,?)", [state["run"], position + len(new)])
+        return len(chunk) == LOG_CHUNK
+
+
+def _names(state: dict) -> dict[str, tuple[str, str]]:
+    """Outbound tag -> ID and name. Not the chain's hops: they carry the same traffic again."""
+    return {f"proxy-{i}": (i, name) for i, name in state.get("servers", {}).items()} | {
+        "direct": (DIRECT, DIRECT)
+    }
+
+
 def record_check(home: Path, state: dict, delay: int | None, at: float | None = None) -> None:
     """Add a check of the only server in use: milliseconds, or None if it failed. Never fails itself."""
     try:
@@ -113,8 +169,7 @@ def _record(db: sqlite3.Connection, state: dict, now: dict, at: int) -> None:
         since, last = at, now
     if now["up"] < last["up"] or now["down"] < last["down"]:
         return  # another process has already saved a newer reading
-    names = {f"proxy-{i}": (i, name) for i, name in state.get("servers", {}).items()}
-    names["direct"] = (DIRECT, DIRECT)  # not the chain's hops: they carry the same traffic again
+    names = _names(state)
     for way in ("up", "down"):
         # Inbound counters are exact but don't know the server. Outbound ones do, but include xray's own checks.
         weights = {
@@ -176,6 +231,12 @@ def summary(home: Path, seconds: int, mode: str, search: str, columns: int, now:
     if search:
         where += " AND instr(fold(name), :search)"
 
+    def top(key: str) -> list[tuple[str, list[int]]]:
+        routes = f"sum(count * (server NOT IN ('{DIRECT}', '{OTHER}')))"
+        routes += "".join(f", sum(count * (server='{server}'))" for server in (DIRECT, OTHER))
+        group = f"GROUP BY {key} ORDER BY sum(count) DESC, {key} LIMIT 10"
+        return [(name, counts) for name, *counts in query(f"{key}, {routes}", group, "connections")]
+
     def query(what: str, group: str = "", table: str = "traffic") -> list[tuple]:
         return db.execute(f"SELECT {what} FROM {table} WHERE {where} {group}", args).fetchall()
 
@@ -196,7 +257,11 @@ def summary(home: Path, seconds: int, mode: str, search: str, columns: int, now:
             args,
         ).fetchall()
         oldest = db.execute("SELECT min(started) FROM runs").fetchone()[0] or now
-        last = db.execute("SELECT mode FROM runs ORDER BY seen DESC LIMIT 1").fetchone()
+        args["since"] = since - HOUR + 1 if since else 0  # connections are counted by the hour
+        device_count, site_count, connections_since = query(
+            "count(DISTINCT device), count(DISTINCT site), min(ts)", "", "connections"
+        )[0]
+        devices, sites = top("device"), top("site")
 
     begun = max(since, oldest)
     offset = time.localtime(now).tm_gmtoff
@@ -236,7 +301,12 @@ def summary(home: Path, seconds: int, mode: str, search: str, columns: int, now:
         "connections": len(runs),
         "connected": connected,
         "uptime": connected / max(1, now - begun),
-        "last_mode": last[0] if last else None,
+        # (name, connections through a server, direct and blocked)
+        "devices": devices,
+        "sites": sites,
+        "device_count": device_count,
+        "site_count": site_count,
+        "connections_since": connections_since,
         # Percent of each step, or None before the first connection ever.
         "online": [
             (ts, 100 * part / max(1, min(now, ts + step) - max(begun, ts)) if ts + step > begun else None)

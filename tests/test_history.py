@@ -5,7 +5,7 @@ from contextlib import closing
 from test_process import get_through
 from textual.widgets import Input, Select, Static
 
-from v2rayx import access, analytics, daemon, history, keeper, stats, store
+from v2rayx import analytics, daemon, history, keeper, stats, store
 from v2rayx.app import V2rayxApp
 from v2rayx.links import parse
 
@@ -59,7 +59,6 @@ def test_filters(tmp_path):
     history.record(tmp_path, other, reading(0, 5, proxy_3=(0, 1)), NOON - 2 * history.DAY + 10)
     assert show(tmp_path)["modes"] == {"balanced": 10, "manual": 5}
     assert show(tmp_path, seconds=history.DAY)["down"] == 10
-    assert show(tmp_path, mode="manual")["last_mode"] == "balanced", "the log is about the latest connection"
     assert show(tmp_path, mode="manual")["down"] == show(tmp_path, search="сервер")["down"] == 5
     assert show(tmp_path, search="' OR 1=1 --")["servers"] == []
 
@@ -106,21 +105,45 @@ def test_percentile_ignores_the_busiest_twentieth():
     assert history._rates([300 * 50] * 5, 100 * 300)[1:] == (0, 50), "idle time counts"
 
 
-def test_connections_by_device_and_site(tmp_path):
-    (tmp_path / "access.log").write_text("""\
-2027/01/01 17:11:25.418258 from 127.0.0.1:52188 accepted //a.example:443 [in-0.0.0.0 -> proxy-1]
-2027/01/01 17:11:25.748974 from tcp:192.168.1.7:52190 accepted tcp:a.example:443 [in-0.0.0.0 -> proxy-2]
-2027/01/01 17:11:26.042855 from 192.168.1.7:52202 accepted http://me:pw@b.example/secret?x=1 [in-0.0.0.0 -> direct]
-2027/01/01 17:11:27.042855 from udp:192.168.1.7:5 accepted udp:[2001:db8::1]:53 [in-0.0.0.0 >> block]
-2027/01/01 17:11:28.406934 from 127.0.0.1:49952 accepted //ifconfig.rest:443 [in-0.0.0.0 -> proxy-1]
-2027/01/01 17:11:29.406934 from 127.0.0.1:49952 rejected proxy/http: something
-""")
-    data = access.connections(tmp_path, 0, None)
-    assert data["first"] == "2027/01/01 17:11:25"
+LOG = """\
+2027/01/05 12:11:25.418258 from 127.0.0.1:52188 accepted //a.example:443 [in-0.0.0.0 -> proxy-1]
+2027/01/05 12:11:25.748974 from tcp:192.168.1.7:52190 accepted tcp:a.example:443 [in-0.0.0.0 -> proxy-2]
+2027/01/05 12:11:26.042855 from 192.168.1.7:52202 accepted http://me:pw@b.example/secret?x=1 [in-0.0.0.0 -> direct]
+2027/01/05 12:11:27.042855 from udp:192.168.1.7:5 accepted udp:[2001:db8::1]:53 [in-0.0.0.0 >> block]
+2027/01/05 12:11:28.406934 from 127.0.0.1:49952 accepted //ifconfig.rest:443 [in-0.0.0.0 -> proxy-1]
+2027/01/05 12:11:29.406934 from 127.0.0.1:49952 rejected proxy/http: something
+"""
+
+
+def test_connections_are_stored_once_without_whole_urls(tmp_path, monkeypatch):
+    monkeypatch.setattr(history, "LOG_CHUNK", 250)  # so lines are cut between chunks
+    path = tmp_path / "access.log"
+    path.write_text(LOG + LOG[:60])  # xray is still writing the last line
+    for _ in range(9):
+        history.record_connections(tmp_path, RUN)
+    data = show(tmp_path)
     assert data["devices"] == [("192.168.1.7", [1, 1, 1]), ("127.0.0.1", [1, 0, 0])]
-    assert data["sites"] == [("a.example", [2, 0, 0]), ("b.example", [0, 1, 0]), ("2001:db8::1", [0, 0, 1])]
-    assert access.connections(tmp_path, 0, {"2", "Direct"})["devices"] == [("192.168.1.7", [1, 1, 0])]
-    assert access.connections(tmp_path / "none", 0, None)["devices"] == []
+    assert data["sites"] == [("a.example", [2, 0, 0]), ("2001:db8::1", [0, 0, 1]), ("b.example", [0, 1, 0])]
+    assert (data["device_count"], data["site_count"], data["connections_since"]) == (2, 3, NOON)
+    assert b"secret" not in (tmp_path / "history.sqlite3").read_bytes()
+
+    path.write_text(LOG + LOG[:97])
+    history.record_connections(tmp_path, RUN, chunks=10)
+    assert show(tmp_path)["sites"][0] == ("a.example", [3, 0, 0])
+    path.write_text(LOG)  # a new connection starts a new log
+    history.record_connections(tmp_path, RUN | {"run": "b", "mode": "manual"}, chunks=10)
+    assert show(tmp_path)["sites"][0] == ("a.example", [5, 0, 0])
+    assert show(tmp_path, mode="manual")["sites"][0] == ("a.example", [2, 0, 0])
+    assert show(tmp_path, search="zwei")["devices"] == [("192.168.1.7", [2, 0, 0])]
+    assert show(tmp_path, seconds=600)["site_count"] == 3, "the hour is counted as a whole"
+    assert show(tmp_path, seconds=600, now=NOON + 7200)["site_count"] == 0
+
+
+def test_connections_before_a_crash_are_kept(tmp_path):
+    store.save(tmp_path / "state.json", RUN | {"exe": "xray", "metrics_port": 1})
+    (tmp_path / "access.log").write_text(LOG)
+    daemon.stop(tmp_path)  # what the next connection does first
+    assert show(tmp_path)["device_count"] == 2
 
 
 def test_damaged_history_is_harmless(tmp_path, caplog):
