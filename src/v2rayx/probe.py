@@ -130,10 +130,18 @@ def _exit_ip(port: int) -> str | None:
 
 def online(port: int) -> str | None:
     """The exit IP according to the first check site that answers through this port, or None if neither does."""
+    found = timed_check(port)
+    return found[0] if found else None
+
+
+def timed_check(port: int) -> tuple[str, int] | None:
+    """The same, with the milliseconds that the site which answered took."""
     for url in config.CHECK_URLS:
+        started = time.monotonic()
         try:
             with _get(port, url, 8) as response:
-                return str(ipaddress.ip_address(response.read(100).decode().strip()))
+                ip = str(ipaddress.ip_address(response.read(100).decode().strip()))
+                return ip, round((time.monotonic() - started) * 1000)
         except (OSError, http.client.HTTPException, ValueError):
             pass
     return None

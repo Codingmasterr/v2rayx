@@ -98,7 +98,13 @@ def build(servers: list[Server], settings: dict, mode: str, metrics_port: int, l
         },
         "stats": {},
         "metrics": {"listen": f"127.0.0.1:{metrics_port}"},
-        "policy": {"system": {"statsInboundUplink": True, "statsInboundDownlink": True}},
+        "policy": {
+            "system": {
+                f"stats{side}{way}": True
+                for side in ("Inbound", "Outbound")
+                for way in ("Uplink", "Downlink")
+            }
+        },
         "inbounds": [
             {
                 "tag": f"in-{address}",

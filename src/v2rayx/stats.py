@@ -4,7 +4,15 @@ import http.client
 import json
 from pathlib import Path
 
-from . import store
+from . import history, store
+
+
+def size(count: float) -> str:
+    for unit in ("B", "KB", "MB", "GB"):
+        if count < 1000:
+            return f"{count:.0f} {unit}" if unit == "B" else f"{count:.1f} {unit}"
+        count /= 1000
+    return f"{count:.1f} TB"
 
 
 def fetch(port: int) -> dict | None:
@@ -17,6 +25,10 @@ def fetch(port: int) -> dict | None:
         return {
             "up": sum(c.get("uplink", 0) for c in counters),
             "down": sum(c.get("downlink", 0) for c in counters),
+            "outbounds": {
+                tag: {"up": c.get("uplink", 0), "down": c.get("downlink", 0)}
+                for tag, c in (raw["stats"].get("outbound") or {}).items()
+            },
             "observatory": raw.get("observatory") or {},
         }
     except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError):
@@ -47,4 +59,5 @@ def record(home: Path, state: dict, save: bool = True) -> tuple[dict | None, dic
     result = totals(saved, state["run"], now["up"], now["down"])
     if save:
         store.save(path, result)
+        history.record(home, state, now)
     return now, result

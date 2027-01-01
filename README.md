@@ -10,6 +10,7 @@ A V2Ray client for the terminal, powered by [xray-core](https://github.com/XTLS/
 - Real delay and download speed tests, for one server or all of them
 - IP purity check: how clean each server's address looks to websites
 - Live speed, session and all-time traffic
+- Analytics: charts of your traffic by server, mode, day and hour
 - Routing by domain, IP, `geosite:` and `geoip:`
 - Searchable logs
 - Daemon mode: runs as a service, without the terminal UI
@@ -170,6 +171,34 @@ chain too, so Fastest finds the server that is fastest behind it. A hop itself i
 - The chain keeps its own copy of each server, so a hop stays in use after you delete it or an update removes it.
   Press `H` to clear the chain.
 - Each hop adds delay.
+
+## Analytics
+
+The Analytics tab shows how much you download and upload, through which servers and in which modes, and when. The
+numbers and charts cover the period, mode and server name you choose at the top.
+
+Besides traffic, it has charts for running a shared or always-on connection:
+
+- **Time connected, server check delay and failed checks**, on the same time axis as the traffic, to see what happened
+  when.
+- **Server health:** how many checks each server answered, and its average and slowest delay. Fastest and Balanced check
+  their servers while v2rayx is open, and Auto-always-connect always. Manual connections are not checked.
+- **Bandwidth:** average, 95th percentile (what many providers bill by) and peak, in 5-minute averages.
+- **Connections by device and top destinations**, divided into through a server, direct and blocked. They cover the
+  latest connection only, and at most its last 40,000 or so connections, because they are read from xray's log.
+
+Good to know:
+
+- It starts with the traffic after you connect with this version: earlier all-time totals can't be divided.
+- **Direct** is traffic that your routing rules send around the servers.
+- With Fastest and Balanced, xray's own checks slightly blur how traffic is divided between servers. Totals are exact.
+- While v2rayx is closed, only Auto-always-connect keeps recording. In the other modes, traffic used meanwhile is
+  spread evenly over that time when you open v2rayx again.
+- Traffic of [daemon mode](#daemon-mode) is not included.
+
+The history stays on your computer, in `history.sqlite3` in v2rayx's data directory (on Linux `~/.local/share/v2rayx`).
+It holds server names, amounts and check results, never the sites you visit: top destinations come from xray's
+`access.log`, which the Logs tab also shows. To erase the history, quit v2rayx and delete the file.
 
 ## IP purity
 

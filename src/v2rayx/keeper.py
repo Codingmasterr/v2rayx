@@ -4,6 +4,7 @@ Like xray, it outlives the TUI. The mode is on while the file `always` exists, a
 so nothing ever has to kill it. The TUI and the keeper both start and stop xray, so both hold switching() meanwhile.
 """
 
+import contextlib
 import logging
 import os
 import subprocess
@@ -11,7 +12,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import config, core, daemon, probe, store
+from . import config, core, daemon, history, probe, stats, store
 from .links import Server
 
 log = logging.getLogger("v2rayx")
@@ -79,14 +80,14 @@ def ensure(home: Path) -> None:
         time.sleep(0.1)
 
 
-def check(state: dict | None) -> str | None:
-    """The exit IP, or None if the connection is down."""
+def check(state: dict | None) -> tuple[str, int] | None:
+    """The exit IP and how many milliseconds the check took, or None if the connection is down."""
     if not state:
         return None
-    if ip := probe.online(state["port"]):
-        return ip
+    if found := probe.timed_check(state["port"]):
+        return found
     time.sleep(RETRY_AFTER)  # switching breaks open connections, so don't do it for a short interruption
-    return probe.online(state["port"])
+    return probe.timed_check(state["port"])
 
 
 def switch(home: Path, down: dict | None) -> None:
@@ -134,7 +135,13 @@ def run(home: Path) -> None:
     while wanted(home):
         try:
             state = daemon.running(home)
-            ip = check(state)
+            if state:
+                with contextlib.suppress(OSError):  # a full disk must not stop the checks
+                    stats.record(home, state)  # the TUI, which also does this, may be closed
+            found = check(state)
+            ip = found[0] if found else None
+            if state:
+                history.record_check(home, state, found[1] if found else None)
             if not ip:
                 log.warning("The connection is down" if state else "xray is not running")
                 switch(home, state)

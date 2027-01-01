@@ -149,6 +149,7 @@ def start(home: Path, xray: Path, config: dict, info: dict) -> dict:
         "port": port,
         "metrics_port": metrics_port,
         "run": uuid.uuid4().hex,
+        "started": time.time(),
     }
     try:
         store.save(home / "state.json", state)

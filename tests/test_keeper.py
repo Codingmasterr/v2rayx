@@ -8,7 +8,7 @@ import time
 import psutil
 import pytest
 
-from v2rayx import config, core, daemon, keeper, probe, store
+from v2rayx import config, core, daemon, history, keeper, probe, store
 from v2rayx.links import parse
 
 DEAD = "ss://YWVzLTI1Ni1nY206cHc@127.0.0.1:1#dead"
@@ -69,6 +69,13 @@ def test_switches_when_the_server_goes_down_and_stops_when_turned_off(
 
     psutil.Process(int((home / "xray.pid").read_text())).kill()
     until(lambda: active(home) == ["ss"] and probe.online(settings["port"]))
+
+    def checks():
+        found = history.summary(home, 0, "", "", 9)["health"]
+        return {name: (count - failed, failed) for name, count, failed, *_ in found}
+
+    until(lambda: checks().get("ss", (0, 0))[0])
+    assert sum(failed for _, failed in checks().values()) >= 1, "the server that went down"
 
     keeper.disconnect(home)
     thread.join(20)

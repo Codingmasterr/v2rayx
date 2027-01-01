@@ -32,7 +32,10 @@ from textual.widgets import (
 )
 
 from . import config, core, daemon, keeper, links, probe, purity, stats, store, subs
+from .access import read_tail
+from .analytics import Analytics
 from .links import Server
+from .stats import size
 
 log = logging.getLogger("v2rayx")
 
@@ -45,14 +48,6 @@ LOG_FILES = {
     "Always-connect": "keeper.log",
 }
 LEVELS = ["debug", "info", "warning", "error"]
-
-
-def size(count: float) -> str:
-    for unit in ("B", "KB", "MB", "GB"):
-        if count < 1000:
-            return f"{count:.0f} {unit}" if unit == "B" else f"{count:.1f} {unit}"
-        count /= 1000
-    return f"{count:.1f} TB"
 
 
 def local_address(state: dict) -> str:
@@ -69,17 +64,6 @@ def filter_log(text: str, level: str, search: str) -> list[str]:
         if (not found or found[1].lower() in allowed) and search in line.lower():
             lines.append("".join(c for c in line if c.isprintable()))
     return lines
-
-
-def read_tail(path: Path, limit: int = 256_000) -> str:
-    try:
-        with path.open("rb") as f:
-            start = max(0, f.seek(0, 2) - limit)
-            f.seek(start)
-            text = f.read().decode("utf-8", "replace")
-    except FileNotFoundError:
-        return ""
-    return text.partition("\n")[2] if start else text  # drop the first, cut-off line
 
 
 class AddScreen(ModalScreen[str | None]):
@@ -237,6 +221,8 @@ class V2rayxApp(App):
                 yield DataTable(id="servers", cursor_type="row", zebra_stripes=True)
             with TabPane("Subscriptions", id="subs-tab"):
                 yield DataTable(id="subs", cursor_type="row", zebra_stripes=True)
+            with TabPane("Analytics", id="analytics-tab"):
+                yield Analytics(self.home)
             with TabPane("Settings", id="settings-tab"):
                 with VerticalScroll(id="settings"):
                     yield from self.compose_settings()
@@ -912,6 +898,9 @@ class V2rayxApp(App):
     def focus_tab(self, event: TabbedContent.TabActivated) -> None:
         if self.is_running and event.pane.id in ("servers-tab", "subs-tab"):
             event.pane.query_one(DataTable).focus()
+        elif self.is_running and event.pane.id == "analytics-tab":
+            self.query_one("#analytics").focus()  # so the arrow keys scroll
+            self.query_one(Analytics).reload()
         self.refresh_log()
 
 
