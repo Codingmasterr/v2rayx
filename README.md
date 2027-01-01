@@ -6,11 +6,13 @@ A V2Ray client for the terminal, powered by [xray-core](https://github.com/XTLS/
 - Subscriptions and share links: VLESS (including REALITY), VMess, Trojan and Shadowsocks
 - Connect to one server, to the fastest, or balance across the fastest ten
 - Auto-always-connect: checks the connection all the time and replaces a server that goes down
+- Proxy chaining: pass through one or more servers before the one you connect to
 - Real delay and download speed tests, for one server or all of them
 - IP purity check: how clean each server's address looks to websites
 - Live speed, session and all-time traffic
 - Routing by domain, IP, `geosite:` and `geoip:`
 - Searchable logs
+- Daemon mode: runs as a service, without the terminal UI
 
 ## Use
 
@@ -28,6 +30,8 @@ xray is downloaded the first time it is needed.
 Then set your browser or system proxy to `127.0.0.1:10808`. The port accepts both SOCKS5 and HTTP. v2rayx does
 not change your system's proxy settings.
 
+To let phones and other devices on your network use it, see [Sharing with your network](#sharing-with-your-network).
+
 **You can close v2rayx and stay connected.** Press `z` (or the Background button): xray keeps running, and v2rayx
 finds it again the next time you open it. Only one v2rayx window can be open at a time. Closing the terminal window does the same. Press `q` to disconnect and quit.
 
@@ -38,6 +42,7 @@ finds it again the next time you open it. Only one v2rayx window can be open at 
 | `b` | Balance across the fastest ten servers |
 | `A` | Auto-always-connect: stay connected, and switch when the server goes down |
 | `d` | Disconnect |
+| `h` / `H` | Add the selected server to the chain, or remove it / clear the chain |
 | `t` | Test the delay of all servers |
 | `s` / `S` | Test the speed of the selected server / of all servers |
 | `p` / `P` | Check the IP purity of the selected server / of all servers |
@@ -70,6 +75,96 @@ same user, for example with `crontab -e`:
 ```
 @reboot /path/to/v2rayx/.venv/bin/v2rayx --always
 ```
+
+## Daemon mode
+
+`v2rayx --daemon` runs without the terminal UI, for servers and service managers such as systemd. It stays in the
+foreground, logs to stderr, and disconnects when it receives SIGTERM or `Ctrl+C`. All configuration comes from options:
+
+```bash
+v2rayx --daemon --sub https://example.com/subscription --port 10808 --rule "direct geosite:category-ir"
+```
+
+| Option | Meaning |
+|---|---|
+| `--sub URL`, `--link LINK` | Where the servers come from. Can be repeated |
+| `--mode MODE` | `always` (default, see above), `fastest`, `balanced` or `manual` |
+| `--server NAME` | The server for `--mode manual`. Default: the first |
+| `--chain LINK` | Pass through this server first. Repeat it for more hops, in order |
+| `--port PORT` | Local SOCKS5 and HTTP port. Default: 10808 |
+| `--listen IP` | Address to listen on. Default: 127.0.0.1. See [Sharing with your network](#sharing-with-your-network) |
+| `--rule RULE` | A routing rule. Can be repeated |
+| `--direct-country ir\|cn\|ru` | Connect directly to sites in this country |
+| `--block-ads`, `--no-bypass-lan` | Block ads; send local network addresses through the proxy too |
+| `--log-level LEVEL` | Detail of xray's own logs. Default: `warning`. `info` and `debug` also log every connection |
+| `--xray PATH` | Use this xray instead of downloading one. Its geo files must be beside it |
+
+Other users of the computer can see a command line, and subscription URLs and share links contain passwords. So put the
+options in a file that only the service's user can read (`chmod 600`), one per line, without quotes:
+
+```
+# /home/me/v2rayx.conf
+--sub https://example.com/subscription
+--mode always
+--rule direct geosite:category-ir
+```
+
+Then create `/etc/systemd/system/v2rayx.service`, and run `sudo systemctl enable --now v2rayx`:
+
+```ini
+[Unit]
+Description=v2rayx
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=me
+ExecStart=/path/to/v2rayx/.venv/bin/v2rayx --daemon @/home/me/v2rayx.conf
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
+```
+
+- Read the log with `journalctl -u v2rayx`.
+- Subscriptions are downloaded only at startup, so restart the service to update them. If a download fails, v2rayx uses
+  the servers from the last start.
+- `fastest` and `balanced` choose their ten servers once, when they connect. Only `always` looks for a working server
+  among all of them later.
+- The service is separate from the terminal UI: it has its own servers, settings, xray and files (on Linux in
+  `~/.local/share/v2rayx-daemon`, including xray's `error.log`). To use both at once, give them different ports.
+
+## Sharing with your network
+
+By default only your own computer can connect to v2rayx. To let other devices use it, set **Listen address** in Settings
+to `0.0.0.0` and reconnect. Then set the proxy on those devices to this computer's IP address and port 10808. Your
+firewall may have to allow the port.
+
+`0.0.0.0` means every network this computer is in, including IPv6. To use only one of them, enter this computer's
+address in it, such as `192.168.1.5`. `127.0.0.1` keeps working for the computer itself.
+
+**There is no password.** Everyone who can reach the port can use your servers, and reach your local network through
+this computer. Don't do this on public Wi-Fi, or on a server with a public address unless a firewall protects the port.
+Other devices can't use it to reach programs that only listen on this computer itself (`localhost`).
+
+## Proxy chaining
+
+Select a server and press `h` to pass through it before the server you connect to. Press `h` on more servers to add
+more hops: the first column shows their order. Then connect as usual, in any mode:
+
+```
+you → hop 1 → hop 2 → the server you connect to → website
+```
+
+Websites see the address of the last server. Only hop 1 sees yours. Delay, speed and purity tests go through the
+chain too, so Fastest finds the server that is fastest behind it. A hop itself is tested through the hops before it.
+
+- Changes apply when you reconnect. The status line shows the chain in use after `via`.
+- Every hop must work. Auto-always-connect replaces the last server, never a hop.
+- The chain keeps its own copy of each server, so a hop stays in use after you delete it or an update removes it.
+  Press `H` to clear the chain.
+- Each hop adds delay.
 
 ## IP purity
 

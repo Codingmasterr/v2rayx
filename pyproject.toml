@@ -20,7 +20,7 @@ Repository = "https://github.com/codingmasterr/v2rayx"
 Issues = "https://github.com/codingmasterr/v2rayx/issues"
 
 [project.scripts]
-v2rayx = "v2rayx.app:main"
+v2rayx = "v2rayx.cli:main"
 
 [build-system]
 requires = ["uv_build>=0.12.15,<0.13.0"]

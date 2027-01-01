@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 
 from . import config
 from .core import CoreError, environment
-from .daemon import ARGS, free_ports, last_line
+from .daemon import ARGS, free_ports, last_line, validate
 from .links import Server
 
 BATCH = 50
@@ -52,7 +52,7 @@ def reset() -> None:
 
 
 @contextmanager
-def _test_xray(home: Path, xray: Path, servers: list[Server]) -> Iterator[list[int]]:
+def _test_xray(home: Path, xray: Path, servers: list[Server], hops: list[Server]) -> Iterator[list[int]]:
     ports = free_ports(len(servers))
     with tempfile.TemporaryFile() as output:
         try:
@@ -69,7 +69,7 @@ def _test_xray(home: Path, xray: Path, servers: list[Server]) -> Iterator[list[i
         try:
             if _cancelled.is_set():  # checked after add(), so cancel() can't miss this process
                 raise Stopped
-            process.stdin.write(json.dumps(config.build_test(servers, ports)).encode())
+            process.stdin.write(json.dumps(config.build_test(servers, ports, hops)).encode())
             process.stdin.close()
             deadline = time.monotonic() + 10
             while not all(map(_listening, ports)):  # xray opens them in no fixed order
@@ -139,37 +139,44 @@ def online(port: int) -> str | None:
     return None
 
 
-def delays(home: Path, xray: Path, servers: list[Server]) -> Iterator[tuple[Server, int | None]]:
+def delays(
+    home: Path, xray: Path, servers: list[Server], chain: list[dict]
+) -> Iterator[tuple[Server, int | None]]:
     """Yield (server, milliseconds or None) as results arrive. Raises Stopped after cancel()."""
-    return _each(home, xray, servers, _delay)
+    return _each(home, xray, servers, chain, _delay)
 
 
 def exit_ips(
-    home: Path, xray: Path, servers: list[Server], parallel: bool
+    home: Path, xray: Path, servers: list[Server], chain: list[dict], parallel: bool
 ) -> Iterator[tuple[Server, str | None]]:
     """Yield (server, the IP address websites see or None), like delays()."""
-    return _each(home, xray, servers, _exit_ip, workers=16 if parallel else 1)
+    return _each(home, xray, servers, chain, _exit_ip, workers=16 if parallel else 1)
 
 
-def checks(home: Path, xray: Path, servers: list[Server]) -> Iterator[tuple[Server, str | None]]:
+def checks(
+    home: Path, xray: Path, servers: list[Server], chain: list[dict]
+) -> Iterator[tuple[Server, str | None]]:
     """Yield (server, exit IP or None if it is down), like delays()."""
-    return _each(home, xray, servers, online, workers=BATCH)
+    return _each(home, xray, servers, chain, online, workers=BATCH)
 
 
 def _each(
-    home: Path, xray: Path, servers: list[Server], test: Callable, workers: int = 16
+    home: Path, xray: Path, servers: list[Server], chain: list[dict], test: Callable, workers: int = 16
 ) -> Iterator[tuple[Server, object]]:
+    hops = config.parse_chain(chain)
+    if hops:  # otherwise a hop that xray rejects would make every server look broken
+        validate(home, xray, config.build_test([], [], hops))
     for i in range(0, len(servers), BATCH):
-        yield from _batch(home, xray, servers[i : i + BATCH], test, workers)
+        yield from _batch(home, xray, servers[i : i + BATCH], hops, test, workers)
         if _cancelled.is_set():
             raise Stopped
 
 
 def _batch(
-    home: Path, xray: Path, servers: list[Server], test: Callable, workers: int
+    home: Path, xray: Path, servers: list[Server], hops: list[Server], test: Callable, workers: int
 ) -> Iterator[tuple[Server, object]]:
     try:
-        with _test_xray(home, xray, servers) as ports, ThreadPoolExecutor(workers) as pool:
+        with _test_xray(home, xray, servers, hops) as ports, ThreadPoolExecutor(workers) as pool:
             jobs = {pool.submit(test, port): s for s, port in zip(servers, ports, strict=True)}
             for job in as_completed(jobs):
                 if _cancelled.is_set():
@@ -185,21 +192,21 @@ def _batch(
             yield servers[0], None
             return
         half = len(servers) // 2
-        yield from _batch(home, xray, servers[:half], test, workers)
-        yield from _batch(home, xray, servers[half:], test, workers)
+        yield from _batch(home, xray, servers[:half], hops, test, workers)
+        yield from _batch(home, xray, servers[half:], hops, test, workers)
 
 
-def speed(home: Path, xray: Path, server: Server) -> float:
+def speed(home: Path, xray: Path, server: Server, chain: list[dict]) -> float:
     """Download speed in bytes per second."""
-    with _test_xray(home, xray, [server]) as [port]:
+    with _test_xray(home, xray, [server], config.parse_chain(chain)) as [port]:
         return _download(port, seconds=8, megabytes=50)
 
 
 def speeds(
-    home: Path, xray: Path, servers: list[Server], parallel: bool
+    home: Path, xray: Path, servers: list[Server], chain: list[dict], parallel: bool
 ) -> Iterator[tuple[Server, float | None]]:
     """Shorter speed tests of many servers, like delays(). Parallel ones compete for the same connection."""
-    return _each(home, xray, servers, _quick_speed, workers=5 if parallel else 1)
+    return _each(home, xray, servers, chain, _quick_speed, workers=5 if parallel else 1)
 
 
 def _quick_speed(port: int) -> float | None:

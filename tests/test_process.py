@@ -1,3 +1,5 @@
+import http.client
+import http.server
 import json
 import os
 import socket
@@ -27,8 +29,8 @@ def start(home, xray, settings, servers, mode="manual"):
     return daemon.start(home, xray, config.build(servers, settings, mode, metrics, home), {"mode": mode})
 
 
-def get_through(port):
-    proxy = urllib.request.ProxyHandler({"https": f"http://127.0.0.1:{port}"})
+def get_through(port, host="127.0.0.1"):
+    proxy = urllib.request.ProxyHandler({"https": f"http://{host}:{port}"})
     with urllib.request.build_opener(proxy).open(config.PROBE_URL, timeout=15) as r:
         return r.status
 
@@ -105,6 +107,64 @@ def test_busy_new_port_leaves_the_current_connection_alone(home, xray, settings,
     assert daemon.running(home) == state
 
 
+def test_unusable_listen_address_leaves_the_current_connection_alone(home, xray, settings, links):
+    state = start(home, xray, settings, [parse(links[0])])
+    with pytest.raises(core.CoreError, match=r"can't listen on 192\.0\.2\.1"):
+        start(home, xray, settings | {"listen": "192.0.2.1"}, [parse(links[0])])
+    assert daemon.running(home) == state
+
+
+def network_address():
+    for name, addresses in psutil.net_if_addrs().items():
+        for a in addresses:
+            if (
+                a.family == socket.AF_INET
+                and psutil.net_if_stats()[name].isup
+                and not a.address.startswith(("127.", "169.254."))
+            ):
+                return a.address
+    pytest.skip("needs a network")
+
+
+@pytest.mark.parametrize("everywhere", ["", "0.0.0.0", "::"])
+def test_listens_on_the_network_without_exposing_this_computer(home, xray, settings, links, everywhere):
+    network = network_address()
+
+    class Private(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *_):
+            pass
+
+    def reach(proxy, host):
+        connection = http.client.HTTPConnection(proxy, state["port"], timeout=2)
+        try:
+            connection.request("GET", f"http://{host}:{private.server_port}/")
+            return connection.getresponse().status
+        except (OSError, http.client.HTTPException):
+            return None
+        finally:
+            connection.close()
+
+    rules = "direct 127.0.0.0/8\ndirect localhost"  # not even the user's own rules open it to others
+    options = settings | {"listen": everywhere or network, "rules": rules}
+    state = start(home, xray, options, [parse(links[0])])
+    assert state["listen"] == (everywhere or network)
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Private) as private:
+        threading.Thread(target=private.serve_forever, daemon=True).start()
+        for host in ("127.0.0.1", "localhost"):
+            assert reach("127.0.0.1", host) == 200
+            assert reach(network, host) is None
+        private.shutdown()
+    before = stats.fetch(state["metrics_port"])["down"]
+    assert get_through(state["port"]) == 204
+    middle = stats.fetch(state["metrics_port"])["down"]
+    assert get_through(state["port"], network) == 204
+    assert before < middle < stats.fetch(state["metrics_port"])["down"], "both addresses are counted"
+
+
 @pytest.mark.skipif(os.name == "nt", reason="needs a shell script")
 @pytest.mark.parametrize("command", ["exec", ""])
 def test_xray_behind_a_script_is_never_left_running(home, xray, settings, links, command):
@@ -139,13 +199,13 @@ def test_unusable_xray_is_reported_not_blamed_on_servers(home, links):
     broken = home / "broken"
     broken.write_bytes(b"junk")
     with pytest.raises(core.CoreError, match="Could not run xray"):
-        list(probe.delays(home, broken, parse_many("\n".join(links))[0]))
+        list(probe.delays(home, broken, parse_many("\n".join(links))[0], []))
 
 
 def test_waits_for_every_test_port(home, xray, links, monkeypatch):
     checked, real = set(), probe._listening
     monkeypatch.setattr(probe, "_listening", lambda port: real(port) and not checked.add(port))
-    with probe._test_xray(home, xray, parse_many("\n".join(links))[0]) as ports:
+    with probe._test_xray(home, xray, parse_many("\n".join(links))[0], []) as ports:
         assert checked == set(ports)
 
 
@@ -178,14 +238,14 @@ def test_delay_isolates_dead_and_invalid_servers(home, xray, links):
     good = parse_many("\n".join(links))[0]
     dead = parse("ss://YWVzLTI1Ni1nY206cHc@127.0.0.1:1#dead")
     invalid = parse("ss://bm9wZTpwdw@127.0.0.1:1#invalid-cipher")
-    result = {s.name: ms for s, ms in probe.delays(home, xray, [*good, dead, invalid])}
+    result = {s.name: ms for s, ms in probe.delays(home, xray, [*good, dead, invalid], [])}
     assert result.pop("dead") is None
     assert result.pop("invalid-cipher") is None
     assert len(result) == 3 and all(ms > 0 for ms in result.values())
 
 
 def test_speed(home, xray, links):
-    assert probe.speed(home, xray, parse(links[0])) > 0
+    assert probe.speed(home, xray, parse(links[0]), []) > 0
     assert not probe._active
 
 
@@ -206,7 +266,7 @@ def test_parallel_options(home, xray, links, monkeypatch, run, worker, parallel)
 
     monkeypatch.setattr(probe, worker, fake)
     servers = parse_many("\n".join(links))[0]
-    results = {s.id: port for s, port in getattr(probe, run)(home, xray, servers, parallel)}
+    results = {s.id: port for s, port in getattr(probe, run)(home, xray, servers, [], parallel)}
     assert peak == (3 if parallel else 1)
     assert set(results) == {s.id for s in servers} and len(set(results.values())) == 3
 

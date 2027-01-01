@@ -38,7 +38,8 @@ def switching(home: Path):
 def connect(home: Path, xray: Path, servers: list[Server], settings: dict, mode: str) -> None:
     """Start xray and turn always-connect on or off to match the mode. The caller holds switching()."""
     cfg = config.build(servers, settings, mode, daemon.free_ports(1)[0], home)
-    daemon.start(home, xray, cfg, {"mode": mode, "servers": {s.id: s.name for s in servers}})
+    chain = [hop["name"] for hop in settings["chain"]]
+    daemon.start(home, xray, cfg, {"mode": mode, "servers": {s.id: s.name for s in servers}, "chain": chain})
     if mode == "always":
         (home / "always").touch()
     else:
@@ -91,13 +92,15 @@ def check(state: dict | None) -> str | None:
 def switch(home: Path, down: dict | None) -> None:
     """Connect to the first server that passes the check, trying the ones after the current server first."""
     data = store.load_data(home)
-    servers = store.servers(data)
+    chain = data["settings"]["chain"]
+    hops = [hop["id"] for hop in chain]
+    servers = [s for s in store.servers(data) if s.id not in hops]
     old = (down or store.load(home / "state.json", {})).get("servers", {})
     after = next((i for i, s in enumerate(servers, 1) if s.id in old), 0)
     xray = core.binary(home, data["settings"])
     if not xray:
         raise core.CoreError("xray is not installed. Connect once in v2rayx to download it.")
-    results = probe.checks(home, xray, servers[after:] + servers[:after])
+    results = probe.checks(home, xray, servers[after:] + servers[:after], chain)
     try:
         # A long list takes minutes if every server is down, so also stop when the mode is turned off.
         server, ip = next((r for r in results if r[1] or not wanted(home)), (None, None))

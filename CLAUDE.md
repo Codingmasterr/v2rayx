@@ -12,6 +12,7 @@ Required features: subscription management, upload/download speed and totals, lo
 
 ```bash
 uv run v2rayx                              # run the app
+uv run v2rayx --daemon --link LINK         # run as a service, without the TUI
 uv run textual console                     # devtools: shows print() and log output, run in a second terminal
 uv run textual run --dev -c v2rayx         # run the app attached to that console
 uv run pytest                              # all tests
@@ -32,6 +33,9 @@ Data flows one way: subscription URL → share links (`vless://`, `vmess://`, `t
 - **Every change restarts xray** with a newly generated config. The config is validated first, so a bad one leaves the current connection alone. xray's control API is not used.
 - **Fastest and Balanced use a pool of the 10 quickest servers** from a delay test, not the whole list.
 - **Auto-always-connect** (`keeper.py`) is a second background process, because the check must go on without the TUI. It requests `config.CHECK_URLS` through the user's port and, when neither answers twice in a row, connects to the first server that passes the same check. It never replaces a connection unless it has found a server that works. It reads servers and settings from `data.json` at every switch, so changed settings also apply then. A rule placed before the user's sends the check sites through the server; otherwise a `direct` rule could hide that it is down.
+- **Daemon mode** (`cli.py`, `v2rayx --daemon`) stays in the foreground for service managers, and stops xray on SIGTERM. All configuration comes from arguments. It has its own data directory (`cli.HOME`), so it never touches the TUI's servers or connection. For `always` it writes the servers and settings to `data.json` there and runs `keeper.run()` in its own process. `cli.main` is the entry point and imports `app` only for the TUI, so a service never loads Textual.
+- **Proxy chain:** `settings["chain"]` lists the hops before the connected server, as `id`, `name` and `link`. It is a copy, so updating a subscription can't change it. Everything that builds a config must pass the chain on, and an unusable hop must be an error: skipping it would show the user's address to the next server. Hops are never used as the last server.
+- **Listen address:** `settings["listen"]` may open the port to the network. `127.0.0.1` always stays open too, as a second inbound if needed, because the keeper and `subs.py` use it; traffic is the sum of all inbounds. `config.NOT_FROM_NETWORK` comes before the user's rules and stops other devices from reaching this computer's loopback services.
 - **Share links are the stored form** of a server (`data.json`); they are parsed again at startup, so parser fixes apply to saved servers. A server's ID is a hash of its link without the name (for VMess, of the decoded data without `ps`).
 - **In `app.py`, blocking work runs in thread workers** and touches widgets only through `call_from_thread`. Wrap network requests in `download()`, so Esc and quitting don't wait for them. `begin()` and `progress("")` guard against two operations running at once.
 - **Speed tests of all servers run one at a time by default**, because parallel downloads share the connection and make every server look slow. Tests of several servers share one xray (`_each`), so their ports can't clash. `probe.cancel()` stops tests, and `begin()` resets it.
@@ -70,6 +74,7 @@ Checked against Xray 26.12.22:
 - **Use inbound counters for the user's traffic.** Outbound counters also include observatory probes. All counters start at zero in each new process, so persist totals across restarts.
 - **Balancing:** a balancer's `selector` matches outbound tags by prefix, so give all servers a common one (e.g. `proxy-`). `leastPing` fails at startup unless an `observatory` is configured.
 - **`fallbackTag` is required on balancers:** without it, `roundRobin` and `random` ignore the observatory and keep using dead servers.
+- **Chaining:** `streamSettings.sockopt.dialerProxy` names the outbound to dial through. Two connections ignore it: XHTTP `downloadSettings`, unless `sockopt.penetrate` is true, and the DNS lookup for `echConfigList`, unless `tlsSettings.echSockopt` has its own `dialerProxy`.
 - **Removed config formats:** `vnext` and `servers` (settings are now flat), and `allowInsecure`. Most examples online still use them. Unencrypted VLESS to a public address is refused.
 - **Port conflicts can be silent on Linux:** a second xray on the same port starts normally and shares it with the first. Check that the port is free before launching, and reattach to a running instance instead of starting another. A port held by a program other than xray does make startup fail.
 - **Blocking:** the `blackhole` outbound is deprecated. Use `freedom` with `"settings": {"firewall": [{"action": "block"}]}`.

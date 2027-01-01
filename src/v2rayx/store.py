@@ -17,6 +17,7 @@ log = logging.getLogger("v2rayx")
 HOME = Path(platformdirs.user_data_dir("v2rayx", appauthor=False))
 
 DEFAULT_SETTINGS = {
+    "listen": "127.0.0.1",
     "port": 10808,
     "xray_path": "",
     "auto_connect": False,
@@ -24,7 +25,9 @@ DEFAULT_SETTINGS = {
     "block_ads": False,
     "direct_country": "",
     "rules": "",
+    "chain": [],  # id, name and link of each server that traffic passes through first
     "log_level": "info",
+    "access_log": True,  # only daemon mode turns it off
     "purity_key": "",
     "parallel_speed": False,
     "parallel_purity": True,

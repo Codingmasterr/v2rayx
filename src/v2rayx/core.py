@@ -24,7 +24,8 @@ def asset_name() -> str:
         return f"Xray-{SYSTEMS[platform.system()]}-{MACHINES[platform.machine().lower()]}.zip"
     except KeyError:
         raise CoreError(
-            f"No automatic download for {platform.system()} {platform.machine()}. Set the xray path in Settings."
+            f"No automatic download for {platform.system()} {platform.machine()}. "
+            "Set the path to xray in Settings or with --xray."
         ) from None
 
 

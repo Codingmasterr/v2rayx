@@ -70,12 +70,26 @@ def free_ports(count: int) -> list[int]:
     return ports
 
 
-def _check_port(port: int) -> None:
+def _bind(host: str, port: int) -> None:
+    socket.create_server((host, port), family=socket.AF_INET6 if ":" in host else socket.AF_INET).close()
+
+
+def _check_address(host: str) -> None:
+    try:
+        _bind(host, 0)
+    except OSError:
+        raise CoreError(
+            f"This computer can't listen on {host}. Change it in Settings or with --listen."
+        ) from None
+
+
+def _check_port(port: int, hosts: tuple[str, ...] = ()) -> None:
     # xray listens with SO_REUSEPORT on Linux, so it would silently share the port instead of failing.
     try:
-        socket.create_server(("127.0.0.1", port)).close()
+        for host in {"127.0.0.1", *hosts}:  # macOS lets 0.0.0.0 share a port that is taken on 127.0.0.1
+            _bind(host, port)
     except OSError:
-        raise CoreError(f"Port {port} is already in use. Change it in Settings.") from None
+        raise CoreError(f"Port {port} is already in use. Change it in Settings or with --port.") from None
 
 
 def validate(home: Path, xray: Path, config: dict) -> None:
@@ -104,12 +118,15 @@ def start(home: Path, xray: Path, config: dict, info: dict) -> dict:
     """Validate the config, replace any running xray, and return the new state once it is ready."""
     validate(home, xray, config)
     port = config["inbounds"][0]["port"]
+    hosts = tuple(inbound["listen"] for inbound in config["inbounds"])
+    for host in hosts:
+        _check_address(host)
     current = running(home)
     if current and current["port"] != port:
-        _check_port(port)  # before stop(), so a port in use leaves the current connection alone
+        _check_port(port, hosts)  # before stop(), so a port in use leaves the current connection alone
     stop(home)
     metrics_port = int(config["metrics"]["listen"].rpartition(":")[2])
-    _check_port(port)
+    _check_port(port, hosts)
     _check_port(metrics_port)
     # shortcut: logs rotate only here, because Windows can't rename open files; a very long run grows them.
     for name in LOGS:
@@ -126,7 +143,13 @@ def start(home: Path, xray: Path, config: dict, info: dict) -> dict:
             env=environment(home, xray),
             **DETACH,
         )
-    state = info | {"exe": str(xray), "port": port, "metrics_port": metrics_port, "run": uuid.uuid4().hex}
+    state = info | {
+        "exe": str(xray),
+        "listen": hosts[0],
+        "port": port,
+        "metrics_port": metrics_port,
+        "run": uuid.uuid4().hex,
+    }
     try:
         store.save(home / "state.json", state)
         (home / "xray.pid").write_text(str(process.pid))

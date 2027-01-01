@@ -13,10 +13,10 @@ def fetch(port: int) -> dict | None:
     try:
         connection.request("GET", "/debug/vars")
         raw = json.loads(connection.getresponse().read())
-        counters = raw["stats"]["inbound"].get("in", {})
+        counters = raw["stats"]["inbound"].values()  # one for each listen address
         return {
-            "up": counters.get("uplink", 0),
-            "down": counters.get("downlink", 0),
+            "up": sum(c.get("uplink", 0) for c in counters),
+            "down": sum(c.get("downlink", 0) for c in counters),
             "observatory": raw.get("observatory") or {},
         }
     except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError):

@@ -4,7 +4,8 @@ import ipaddress
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .links import Server
+from .core import CoreError
+from .links import Server, parse
 
 PROBE_URL = "https://www.gstatic.com/generate_204"
 # Always-connect mode tests the connection with these. Each replies with only the IP address it sees.
@@ -15,7 +16,17 @@ MODES = {
     "balanced": "Balanced",
     "always": "Auto-always-connect",
 }
+POOL_SIZE = 10  # Fastest and Balanced use this many of the quickest servers
 ONE_SERVER = ("manual", "always")
+LOCAL = "127.0.0.1"
+# Without this, other devices could reach services that only listen on this computer, through the direct outbound.
+NOT_FROM_NETWORK = [
+    {"sourceIP": ["!127.0.0.0/8", "!::1/128"], **match, "outboundTag": "block"}
+    for match in (
+        {"ip": ["127.0.0.0/8", "0.0.0.0/8", "::1/128", "::/128"]},
+        {"domain": [r"regexp:(^|\.)localhost(\.|$)"]},
+    )
+]
 # Only countries present in the geo files shipped with xray.
 COUNTRIES = {
     "ir": ("Iran", ["geosite:category-ir"], ["geoip:ir"]),
@@ -24,12 +35,63 @@ COUNTRIES = {
 }
 
 
+def parse_listen(text: str) -> str:
+    try:
+        address = ipaddress.ip_address(text)
+        if "%" not in text:  # xray can't listen on an IPv6 address with a zone
+            return str(address)
+    except ValueError:
+        pass
+    raise ValueError("The listen address must be an IP address, for example 127.0.0.1 or 0.0.0.0")
+
+
+def _listen_on(address: str) -> list[str]:
+    """Always also this computer itself, because v2rayx uses its own port too."""
+    if ipaddress.ip_address(address).is_unspecified:  # all addresses, so also this one
+        return [address]
+    return list(dict.fromkeys([address, LOCAL]))
+
+
+def parse_chain(chain: list[dict]) -> list[Server]:
+    """The saved chain -> the servers traffic passes through first, starting with the one nearest to the user."""
+    try:
+        return [parse(hop["link"]) for hop in chain]
+    except ValueError as e:  # never skip a hop: the next server would see who is connecting
+        raise CoreError(f"A server in the chain can't be used: {e}. Press H to clear the chain.") from e
+
+
+def _outbounds(servers: list[Server], hops: list[Server]) -> list[dict]:
+    """Servers are reached through all hops, and a hop through the ones before it."""
+
+    def outbound(server: Server, tag: str) -> dict:
+        before = hops[: ids.index(server.id)] if server.id in ids else hops
+        if not before:
+            return {"tag": tag, **server.outbound}
+        # Without penetrate, a separate XHTTP download connection goes around the chain.
+        sockopt = {"dialerProxy": f"hop-{before[-1].id}", "penetrate": True}
+        stream = server.outbound["streamSettings"] | {"sockopt": sockopt}
+        # shortcut: not set for ECH inside XHTTP downloadSettings; add it there if links start to use that.
+        if "tlsSettings" in stream:  # the DNS lookup of ECH keys would go around it too
+            stream["tlsSettings"] = stream["tlsSettings"] | {"echSockopt": sockopt}
+        return {"tag": tag, **server.outbound, "streamSettings": stream}
+
+    ids = [h.id for h in hops]
+    # Not the proxy- prefix for hops, or balancers would pick them as the last server.
+    return [*(outbound(s, s.tag) for s in servers), *(outbound(h, f"hop-{h.id}") for h in hops)]
+
+
 def build(servers: list[Server], settings: dict, mode: str, metrics_port: int, log_dir: Path) -> dict:
     """The main config. Put the preferred server first: xray falls back to the first outbound."""
+    hops = parse_chain(settings["chain"])
+    for server in servers:
+        if server.id in [h.id for h in hops]:
+            raise CoreError(
+                f"{server.name} is part of the chain. Connect to another server, or press h on it."
+            )
     config = {
         "log": {
             "loglevel": settings["log_level"],
-            "access": str(log_dir / "access.log"),
+            "access": str(log_dir / "access.log") if settings["access_log"] else "none",
             "error": str(log_dir / "error.log"),
         },
         "stats": {},
@@ -37,16 +99,17 @@ def build(servers: list[Server], settings: dict, mode: str, metrics_port: int, l
         "policy": {"system": {"statsInboundUplink": True, "statsInboundDownlink": True}},
         "inbounds": [
             {
-                "tag": "in",
-                "listen": "127.0.0.1",
+                "tag": f"in-{address}",
+                "listen": address,
                 "port": settings["port"],
                 "protocol": "mixed",  # SOCKS5 and HTTP on one port
                 "settings": {"udp": True},
                 "sniffing": {"enabled": True, "destOverride": ["http", "tls", "quic"], "routeOnly": True},
             }
+            for address in _listen_on(settings["listen"])
         ],
         "outbounds": [
-            *({"tag": s.tag, **s.outbound} for s in servers),
+            *_outbounds(servers, hops),
             {"tag": "direct", "protocol": "freedom"},
             {"tag": "block", "protocol": "freedom", "settings": {"firewall": [{"action": "block"}]}},
         ],
@@ -65,7 +128,7 @@ def build(servers: list[Server], settings: dict, mode: str, metrics_port: int, l
         # shortcut: AsIs never resolves domains locally, so geoip rules only match raw IPs. Resolving would
         # leak names to the local DNS; upgrade by adding a DNS server reached through the proxy.
         "domainStrategy": "AsIs",
-        "rules": [*_rules(settings, target), {"network": "tcp,udp", **target}],
+        "rules": [*NOT_FROM_NETWORK, *_rules(settings, target), {"network": "tcp,udp", **target}],
     }
     if mode == "always":
         # Before the user's rules: one that sends these sites around the server would hide that it is down.
@@ -127,7 +190,7 @@ def _is_ip(match: str) -> bool:
         return False
 
 
-def build_test(servers: list[Server], ports: list[int]) -> dict:
+def build_test(servers: list[Server], ports: list[int], hops: list[Server]) -> dict:
     """One local HTTP proxy port per server, for delay and speed tests."""
     return {
         "log": {"loglevel": "error", "access": "none"},
@@ -135,6 +198,6 @@ def build_test(servers: list[Server], ports: list[int]) -> dict:
             {"tag": f"in-{s.id}", "listen": "127.0.0.1", "port": port, "protocol": "http"}
             for s, port in zip(servers, ports, strict=True)
         ],
-        "outbounds": [{"tag": s.tag, **s.outbound} for s in servers],
+        "outbounds": _outbounds(servers, hops),
         "routing": {"rules": [{"inboundTag": [f"in-{s.id}"], "outboundTag": s.tag} for s in servers]},
     }

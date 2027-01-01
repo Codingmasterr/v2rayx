@@ -36,7 +36,6 @@ from .links import Server
 
 log = logging.getLogger("v2rayx")
 
-POOL_SIZE = 10
 SAVE_EVERY = 10  # seconds between writes of the traffic totals
 LOG_FILES = {
     "xray": "error.log",
@@ -54,6 +53,11 @@ def size(count: float) -> str:
             return f"{count:.0f} {unit}" if unit == "B" else f"{count:.1f} {unit}"
         count /= 1000
     return f"{count:.1f} TB"
+
+
+def local_address(state: dict) -> str:
+    host = state.get("listen", config.LOCAL)  # missing if an older version started xray
+    return f"[{host}]:{state['port']}" if ":" in host else f"{host}:{state['port']}"
 
 
 def filter_log(text: str, level: str, search: str) -> list[str]:
@@ -127,7 +131,7 @@ class V2rayxApp(App):
     #tabs { height: 1fr; }
     #tools { height: 3; padding: 0 1; }
     #tools Horizontal { height: 1; }
-    #tools Button { margin-right: 1; }
+    #tools Button { margin-right: 1; min-width: 0; }
     DataTable { height: 1fr; }
     #empty { padding: 1 2; color: $text-muted; }
     .field { height: 3; }
@@ -160,6 +164,8 @@ class V2rayxApp(App):
         Binding("t", "test_delay", show=False),
         Binding("s", "test_speed", show=False),
         Binding("S", "test_all_speeds", show=False),
+        Binding("h", "chain", show=False),
+        Binding("H", "clear_chain", show=False),
         Binding("p", "check_purity", show=False),
         Binding("P", "check_all_purity", show=False),
         Binding("escape", "stop_tests", show=False),
@@ -208,6 +214,12 @@ class V2rayxApp(App):
                         yield Button("Test all delays (t)", action="app.test_delay", compact=True)
                         yield Button("Test all speeds (S)", action="app.test_all_speeds", compact=True)
                         yield Button("Check all IPs (P)", action="app.check_all_purity", compact=True)
+                        yield Button(
+                            "Chain (h)",
+                            action="app.chain",
+                            compact=True,
+                            tooltip="Pass through this server before the one you connect to. H clears the chain",
+                        )
                     with Horizontal():
                         yield Button("Test speed (s)", action="app.test_speed", compact=True)
                         yield Button("Check IP purity (p)", action="app.check_purity", compact=True)
@@ -249,6 +261,11 @@ class V2rayxApp(App):
         levels = [(x.title(), x) for x in LEVELS]
         yield field("Connect to fastest on start", Switch(s["auto_connect"], id="auto_connect"))
         yield field("Local port (SOCKS5 + HTTP)", Input(str(s["port"]), type="integer", id="port"))
+        yield field(
+            "Listen address",
+            Input(s["listen"], id="listen"),
+            "0.0.0.0: network, no password",
+        )
         yield field("Bypass local network", Switch(s["bypass_lan"], id="bypass_lan"))
         yield field("Block ads", Switch(s["block_ads"], id="block_ads"))
         yield field(
@@ -373,11 +390,12 @@ class V2rayxApp(App):
             key=lambda s: self.delays.get(s.id, 1e8) if self.delays.get(s.id, 0) is not None else 1e9
         )
         active = self.state["servers"] if self.state else []
+        hops = {hop["id"]: str(i) for i, hop in enumerate(self.settings["chain"], 1)}
         names = {sub["url"]: sub["name"] for sub in self.data["subs"]}
         table.clear()
         for s in self.servers:
             cells = [
-                "●" if s.id in active else "",
+                ("●" if s.id in active else "") + hops.get(s.id, ""),
                 s.name,
                 s.outbound["protocol"],
                 s.transport,
@@ -453,9 +471,11 @@ class V2rayxApp(App):
             if mode == "manual":
                 pool = [server]
             else:
-                pool = self.measure(xray, servers)[: 1 if mode == "always" else POOL_SIZE]
+                hops = [hop["id"] for hop in self.settings["chain"]]
+                servers = [s for s in servers if s.id not in hops]
+                pool = self.measure(xray, servers)[: 1 if mode == "always" else config.POOL_SIZE]
                 if not pool:
-                    raise core.CoreError("No server responded")
+                    raise core.CoreError("No server responded" + (" through the chain" if hops else ""))
             if mode == "always":
                 self.call_from_thread(self.save)  # the keeper tries servers in this order, now fastest first
             self.progress("Starting xray…")
@@ -474,7 +494,7 @@ class V2rayxApp(App):
         """Test every server's delay and return the working ones, fastest first."""
         results = {}
         try:
-            for server, delay in probe.delays(self.home, xray, servers):
+            for server, delay in probe.delays(self.home, xray, servers, self.settings["chain"]):
                 results[server.id] = delay
                 self.call_from_thread(self.show_result, "delay", server.id, delay)
                 self.progress(f"Testing delay: {len(results)}/{len(servers)} (Esc to stop)")
@@ -482,6 +502,29 @@ class V2rayxApp(App):
             self.call_from_thread(self.show_servers)
         working = [s for s in servers if results.get(s.id) is not None]
         return sorted(working, key=lambda s: results[s.id])
+
+    def action_chain(self) -> None:
+        """Add the selected server to the end of the chain, or remove it."""
+        if server := self.selected():
+            chain = self.settings["chain"]
+            others = [hop for hop in chain if hop["id"] != server.id]
+            new = {"id": server.id, "name": server.name, "link": server.link}
+            self.set_chain(others if len(others) < len(chain) else [*chain, new])
+
+    def action_clear_chain(self) -> None:
+        self.set_chain([])
+
+    def set_chain(self, chain: list[dict]) -> None:
+        if self.busy:  # a running test would mix results from both chains
+            self.notify(f"Still working: {self.busy}", severity="warning", markup=False)
+            return
+        self.settings["chain"] = chain
+        self.delays.clear()  # measured through the old chain
+        self.speeds.clear()
+        self.save()
+        self.show_servers()
+        text = f"Chain: {' → '.join([*(hop['name'] for hop in chain), 'the server you connect to'])}"
+        self.say((text if chain else "Chain cleared") + (". Reconnect to apply." if self.state else ""))
 
     def action_disconnect(self) -> None:
         if self.begin("Disconnecting…"):
@@ -500,7 +543,7 @@ class V2rayxApp(App):
 
     def action_background(self) -> None:
         if self.begin("Closing…"):  # not while connecting, which closing would interrupt
-            where = f"127.0.0.1:{self.state['port']}" if self.state else ""
+            where = local_address(self.state) if self.state else ""
             self.exit(
                 message=f"Still connected in the background on {where}. Run v2rayx to manage it."
                 if where
@@ -565,7 +608,7 @@ class V2rayxApp(App):
         speed = ""
         if state:
             title = f"Connected · {config.MODES[state['mode']]} · {self.describe(state, now)}"
-            title += f" · 127.0.0.1:{state['port']}"
+            title += f" · {local_address(state)}"
             if now:
                 clock = time.monotonic()
                 if self.sample and self.sample[0] == state["run"]:
@@ -582,6 +625,9 @@ class V2rayxApp(App):
             title, session = "Not connected", ""
             if keeper.wanted(self.home):
                 title += " · looking for a server that works"
+        # A running connection keeps the chain it was started with.
+        if chain := state.get("chain") if state else [hop["name"] for hop in self.settings["chain"]]:
+            title += f" · via {' → '.join(chain)}"
         self.query_one("#state", Static).update(title)
         self.query_one("#speed", Static).update(speed)
         self.query_one("#total", Static).update(
@@ -625,7 +671,7 @@ class V2rayxApp(App):
     @work(thread=True)
     def test_speed(self, server: Server) -> None:
         try:
-            speed = probe.speed(self.home, self.get_xray(), server)
+            speed = probe.speed(self.home, self.get_xray(), server, self.settings["chain"])
             self.call_from_thread(self.show_result, "speed", server.id, speed)
             self.say(f"{server.name}: {size(speed)}/s")
         except (core.CoreError, OSError) as e:
@@ -645,7 +691,8 @@ class V2rayxApp(App):
             xray = self.get_xray()
             working = self.measure(xray, servers)
             self.progress(f"Testing speed: 0/{len(working)} (Esc to stop)")
-            results = probe.speeds(self.home, xray, working, self.settings["parallel_speed"])
+            s = self.settings
+            results = probe.speeds(self.home, xray, working, s["chain"], s["parallel_speed"])
             for i, (server, speed) in enumerate(results, 1):
                 self.call_from_thread(self.show_result, "speed", server.id, speed)
                 log.info("Speed of %s: %s", server.name, self.result_text("speed", server.id))
@@ -670,7 +717,8 @@ class V2rayxApp(App):
         try:
             port = self.state["port"] if self.state else None
             users: dict[str, list[Server]] = {}  # servers often share an exit IP, and each check costs quota
-            found = probe.exit_ips(self.home, self.get_xray(), servers, self.settings["parallel_purity"])
+            s = self.settings
+            found = probe.exit_ips(self.home, self.get_xray(), servers, s["chain"], s["parallel_purity"])
             for i, (server, ip) in enumerate(found, 1):
                 self.progress(f"Finding exit IPs: {i}/{len(servers)} (Esc to stop)")
                 if ip:
@@ -805,6 +853,7 @@ class V2rayxApp(App):
         new |= {"rules": self.query_one("#rules", TextArea).text}
         new |= {name: self.query_one(f"#{name}", Input).value.strip() for name in ("xray_path", "purity_key")}
         try:
+            new["listen"] = config.parse_listen(self.query_one("#listen", Input).value.strip())
             new["port"] = int(self.query_one("#port", Input).value or 0)
             if not 1 <= new["port"] <= 65535:
                 raise ValueError("The port must be between 1 and 65535")
@@ -863,9 +912,6 @@ class V2rayxApp(App):
 
 
 def main() -> None:
-    if sys.argv[1:] == ["--always"]:  # without the TUI, for cron or systemd
-        keeper.main(store.HOME)
-        return
     store.set_up_logging(store.HOME, "v2rayx.log")
     try:
         lock = store.lock(store.HOME)
