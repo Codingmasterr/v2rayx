@@ -148,6 +148,11 @@ async def test_choosing_a_chain(home, xray, settings, chained):
     def title(app):
         return str(app.query_one("#state", Static).content)
 
+    def via(app):
+        line = app.query_one("#chain", Static)
+        assert not line.display or line.region.width >= len(str(line.content)), "cut off"
+        return str(line.content) if line.display else ""
+
     def marks(app):
         table = app.query_one("#servers", DataTable)
         return {row[1].plain: row[0].plain for row in map(table.get_row_at, range(3))}
@@ -162,15 +167,15 @@ async def test_choosing_a_chain(home, xray, settings, chained):
         await pilot.press("f")
         await until(pilot, lambda: a.state and not a.busy)
         assert list(a.state["servers"].values()) == ["last"]
-        assert title(a).endswith("via first → second")
+        await until(pilot, lambda: via(a) == "via first → second")
 
     a = V2rayxApp(home)
-    async with a.run_test(size=(130, 32)) as pilot:
+    async with a.run_test(size=(80, 24)) as pilot:
         await until(pilot, lambda: a.state)
         await pilot.press("h")  # the cursor is on the first row
         assert "1" in marks(a).values() and "2" not in marks(a).values()
-        assert title(a).endswith("via first → second"), "the connection still uses the old chain"
+        assert via(a) == "via first → second", "the connection still uses the old chain"
         await pilot.press("H")
         assert store.load_data(home)["settings"]["chain"] == []
         await pilot.press("d")
-        await until(pilot, lambda: title(a) == "Not connected")
+        await until(pilot, lambda: title(a) == "Not connected" and not via(a))

@@ -121,10 +121,11 @@ class V2rayxApp(App):
     TITLE = "v2rayx"
     ENABLE_COMMAND_PALETTE = False  # leaves room for our own keys in the footer
     CSS = """
-    #status { height: 4; padding: 0 2; border-left: thick $error; background: $panel; }
+    #status { height: auto; padding: 0 2; border-left: thick $error; background: $panel; }
     #status.on { border-left: thick $success; }
-    #status Static { height: 1; }
+    #status Static { height: 1; text-wrap: nowrap; text-overflow: ellipsis; }
     #state { text-style: bold; }
+    #chain { display: none; }
     #status Horizontal { height: 1; }
     #speed { width: 1fr; }
     #status Button { margin-left: 1; }
@@ -195,6 +196,7 @@ class V2rayxApp(App):
     def compose(self) -> ComposeResult:
         with Vertical(id="status"):
             yield Static("Checking…", id="state", markup=False)
+            yield Static("", id="chain", markup=False)
             with Horizontal():
                 yield Static("", id="speed", markup=False)
                 yield Button(
@@ -626,8 +628,10 @@ class V2rayxApp(App):
             if keeper.wanted(self.home):
                 title += " · looking for a server that works"
         # A running connection keeps the chain it was started with.
-        if chain := state.get("chain") if state else [hop["name"] for hop in self.settings["chain"]]:
-            title += f" · via {' → '.join(chain)}"
+        chain = state.get("chain") if state else [hop["name"] for hop in self.settings["chain"]]
+        line = self.query_one("#chain", Static)
+        line.display = bool(chain)
+        line.update(f"via {' → '.join(chain or [])}")
         self.query_one("#state", Static).update(title)
         self.query_one("#speed", Static).update(speed)
         self.query_one("#total", Static).update(
