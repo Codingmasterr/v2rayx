@@ -36,20 +36,22 @@ COUNTRIES = {
 
 
 def parse_listen(text: str) -> str:
+    """One or more IP addresses, separated by commas."""
     try:
-        address = ipaddress.ip_address(text)
         if "%" not in text:  # xray can't listen on an IPv6 address with a zone
-            return str(address)
+            return ", ".join(str(ipaddress.ip_address(part.strip())) for part in text.split(","))
     except ValueError:
         pass
-    raise ValueError("The listen address must be an IP address, for example 127.0.0.1 or 0.0.0.0")
+    raise ValueError("Listen addresses must be IP addresses separated by commas: 127.0.0.1, 172.17.0.1")
 
 
-def _listen_on(address: str) -> list[str]:
+def _listen_on(listen: str) -> list[str]:
     """Always also this computer itself, because v2rayx uses its own port too."""
-    if ipaddress.ip_address(address).is_unspecified:  # all addresses, so also this one
-        return [address]
-    return list(dict.fromkeys([address, LOCAL]))
+    addresses = listen.split(", ")
+    for address in addresses:
+        if ipaddress.ip_address(address).is_unspecified:  # all addresses, so also the others
+            return [address]
+    return list(dict.fromkeys([*addresses, LOCAL]))
 
 
 def parse_chain(chain: list[dict]) -> list[Server]:

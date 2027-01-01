@@ -126,8 +126,8 @@ def network_address():
     pytest.skip("needs a network")
 
 
-@pytest.mark.parametrize("everywhere", ["", "0.0.0.0", "::"])
-def test_listens_on_the_network_without_exposing_this_computer(home, xray, settings, links, everywhere):
+@pytest.mark.parametrize("listen", ["{}", "127.0.0.1, {}", "0.0.0.0", "::", "{}, 0.0.0.0"])
+def test_listens_on_the_network_without_exposing_this_computer(home, xray, settings, links, listen):
     network = network_address()
 
     class Private(http.server.BaseHTTPRequestHandler):
@@ -149,9 +149,10 @@ def test_listens_on_the_network_without_exposing_this_computer(home, xray, setti
             connection.close()
 
     rules = "direct 127.0.0.0/8\ndirect localhost"  # not even the user's own rules open it to others
-    options = settings | {"listen": everywhere or network, "rules": rules}
+    options = settings | {"listen": listen.format(network), "rules": rules}
     state = start(home, xray, options, [parse(links[0])])
-    assert state["listen"] == (everywhere or network)
+    everywhere = {"0.0.0.0", "::"} & set(listen.split(", "))
+    assert set(state["listen"].split(", ")) == (everywhere or {"127.0.0.1", network})
     with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Private) as private:
         threading.Thread(target=private.serve_forever, daemon=True).start()
         for host in ("127.0.0.1", "localhost"):

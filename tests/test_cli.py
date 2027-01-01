@@ -79,12 +79,12 @@ def test_options_become_settings(tmp_path):
     )
     chain = LINK.replace(":1#dead", ":2#hop")
     args, settings, servers = cli.parse_args(
-        [f"@{file}", "--chain", chain, "--no-bypass-lan", "--port=99", "--listen=::"]
+        [f"@{file}", "--chain", chain, "--no-bypass-lan", "--port=99", "--listen=127.0.0.1", "--listen=::1"]
     )
     assert args.sub == [f"{SUB}?a=b"] and args.mode == "always"
     assert [s.name for s in servers] == ["dead"]
     assert settings["rules"] == "direct geosite:google\nblock x.com"
-    assert (settings["listen"], settings["port"]) == ("::", 99)
+    assert (settings["listen"], settings["port"]) == ("127.0.0.1, ::1", 99)
     assert not settings["bypass_lan"] and not settings["access_log"]
     assert [hop.name for hop in config.parse_chain(settings["chain"])] == ["hop"]
     assert settings.keys() == store.DEFAULT_SETTINGS.keys()
@@ -100,6 +100,7 @@ def test_options_become_settings(tmp_path):
         (["--daemon", "--link", LINK, "--rule=nope"], "--rule: Rule 1"),
         (["--daemon", "--link", LINK, "--port=0"], "--port"),
         (["--daemon", "--link", LINK, "--listen=lan"], "--listen: "),
+        (["--daemon", "--link", LINK, "--listen=::1", "--listen=lan"], "--listen: "),
         (["--daemon", "--link", LINK, "--server=x"], "--mode manual"),
         (["--daemon", "--link", LINK, "--xray=/missing"], "--xray: "),
         (["--daemon", "--subs", SUB], "--subs"),

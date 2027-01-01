@@ -145,7 +145,7 @@ def start(home: Path, xray: Path, config: dict, info: dict) -> dict:
         )
     state = info | {
         "exe": str(xray),
-        "listen": hosts[0],
+        "listen": ", ".join(hosts),
         "port": port,
         "metrics_port": metrics_port,
         "run": uuid.uuid4().hex,

@@ -58,8 +58,9 @@ def parse_args(argv: list[str]) -> tuple[argparse.Namespace, dict, list[Server]]
     add(
         "--listen",
         metavar="IP",
-        default=config.LOCAL,
-        help="address to listen on (default: 127.0.0.1). 0.0.0.0 lets other devices connect, without a password",
+        action="append",
+        default=[],
+        help="address to listen on besides 127.0.0.1. 0.0.0.0 lets other devices connect, without a password",
     )
     add("--rule", action="append", default=[], help="routing rule, for example 'direct geosite:google'")
     add("--direct-country", choices=config.COUNTRIES, default="", help="connect directly to sites in it")
@@ -91,7 +92,7 @@ def parse_args(argv: list[str]) -> tuple[argparse.Namespace, dict, list[Server]]
         parser.error("--port must be between 1 and 65535")
     option = "--listen"
     try:
-        listen = config.parse_listen(args.listen)
+        listen = config.parse_listen(",".join(args.listen or [config.LOCAL]))
         option = "--rule"
         config.parse_rules("\n".join(args.rule))
         option = "--link"

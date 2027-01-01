@@ -56,8 +56,8 @@ def size(count: float) -> str:
 
 
 def local_address(state: dict) -> str:
-    host = state.get("listen", config.LOCAL)  # missing if an older version started xray
-    return f"[{host}]:{state['port']}" if ":" in host else f"{host}:{state['port']}"
+    hosts = state.get("listen", config.LOCAL).split(", ")  # missing if an older version started xray
+    return ", ".join(f"[{h}]:{state['port']}" if ":" in h else f"{h}:{state['port']}" for h in hosts)
 
 
 def filter_log(text: str, level: str, search: str) -> list[str]:
@@ -264,7 +264,7 @@ class V2rayxApp(App):
         yield field("Connect to fastest on start", Switch(s["auto_connect"], id="auto_connect"))
         yield field("Local port (SOCKS5 + HTTP)", Input(str(s["port"]), type="integer", id="port"))
         yield field(
-            "Listen address",
+            "Listen addresses (use commas)",
             Input(s["listen"], id="listen"),
             "0.0.0.0: network, no password",
         )

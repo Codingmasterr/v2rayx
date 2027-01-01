@@ -92,7 +92,7 @@ v2rayx --daemon --sub https://example.com/subscription --port 10808 --rule "dire
 | `--server NAME` | The server for `--mode manual`. Default: the first |
 | `--chain LINK` | Pass through this server first. Repeat it for more hops, in order |
 | `--port PORT` | Local SOCKS5 and HTTP port. Default: 10808 |
-| `--listen IP` | Address to listen on. Default: 127.0.0.1. See [Sharing with your network](#sharing-with-your-network) |
+| `--listen IP` | Address to listen on besides 127.0.0.1. Can be repeated. See [Sharing with your network](#sharing-with-your-network) |
 | `--rule RULE` | A routing rule. Can be repeated |
 | `--direct-country ir\|cn\|ru` | Connect directly to sites in this country |
 | `--block-ads`, `--no-bypass-lan` | Block ads; send local network addresses through the proxy too |
@@ -137,12 +137,17 @@ WantedBy=multi-user.target
 
 ## Sharing with your network
 
-By default only your own computer can connect to v2rayx. To let other devices use it, set **Listen address** in Settings
+By default only your own computer can connect to v2rayx. To let other devices use it, set **Listen addresses** in Settings
 to `0.0.0.0` and reconnect. Then set the proxy on those devices to this computer's IP address and port 10808. Your
 firewall may have to allow the port.
 
 `0.0.0.0` means every network this computer is in, including IPv6. To use only one of them, enter this computer's
-address in it, such as `192.168.1.5`. `127.0.0.1` keeps working for the computer itself.
+address in it, such as `192.168.1.5`. To use several, separate them with commas. `127.0.0.1` always works too, for the
+computer itself.
+
+For Docker, enter `127.0.0.1, 172.17.0.1` (the computer's usual address in Docker's default network), and use
+`172.17.0.1:10808` as the proxy in containers. v2rayx can't connect while one of the addresses doesn't exist, so
+Docker must be running first. For a systemd service, add `docker.service` to `After=`.
 
 **There is no password.** Everyone who can reach the port can use your servers, and reach your local network through
 this computer. Don't do this on public Wi-Fi, or on a server with a public address unless a firewall protects the port.

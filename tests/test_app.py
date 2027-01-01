@@ -121,14 +121,14 @@ async def test_settings_are_checked_and_saved(app, home):
         a.query_one("#save").press()
         await pilot.pause()
         assert store.load_data(home)["settings"]["rules"] == ""
-        a.query_one("#listen", Input).value = "0.0.0.0"
+        a.query_one("#listen", Input).value = "127.0.0.1,172.17.0.1"
         a.query_one("#port", Input).value = "12345"
         a.query_one("#parallel_speed", Switch).value = True
         a.query_one("#parallel_purity", Switch).value = False
         a.query_one("#save").press()
         await pilot.pause()
     saved = store.load_data(home)["settings"]
-    assert saved["listen"] == "0.0.0.0"
+    assert saved["listen"] == "127.0.0.1, 172.17.0.1"
     assert (saved["rules"], saved["port"]) == ("direct geosite:google", 12345)
     assert (saved["parallel_speed"], saved["parallel_purity"]) == (True, False)
 
